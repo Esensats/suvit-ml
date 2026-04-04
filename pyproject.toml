@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "churn"
+version = "0.1.0"
+requires-python = ">=3.13"
+dependencies = [
+    "pandas",
+    "polars",
+    "numpy",
+    "torch",
+    "scikit-learn",
+    "umap-learn",
+    "hdbscan",
+    "pydantic",
+    "joblib",
+    "tqdm",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["churn"]
