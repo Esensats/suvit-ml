@@ -57,6 +57,7 @@ def train(
     lgbm_trees: int = 1000,
     tune: bool = False,
     tune_trials: int = 30,
+    oot: bool = False,
 ) -> tuple[InferencePipeline, dict, dict, pd.DataFrame | None]:
     # ------------------------------------------------------------------
     # Instantiate all components (DI — nothing is hard-wired inside the pipeline)
@@ -80,15 +81,29 @@ def train(
     print(f"Classifier: {classifier}")
 
     # ------------------------------------------------------------------
-    # 80/20 stratified split for internal validation
-    # (training pipeline receives only the 80% slice)
+    # Train/val split: random 80/20 (default) or OOT by subscription date
     # ------------------------------------------------------------------
     full_loader  = CSVDataLoader("data/traindata", prefix="train")
     full_data    = full_loader.load()
     all_users    = full_data["users"]
-    train_users, val_users = train_test_split(
-        all_users, test_size=0.2, stratify=all_users["churn_status"], random_state=42
-    )
+
+    if oot:
+        # Split by subscription_start_date: latest calendar month → val
+        props = full_data["properties"][["user_id", "subscription_start_date"]].copy()
+        props["_date"] = pd.to_datetime(props["subscription_start_date"], utc=True, errors="coerce")
+        cutoff = props["_date"].max().to_period("M").to_timestamp(how="S").tz_localize("UTC")
+        val_uids_ser   = props.loc[props["_date"] >= cutoff, "user_id"]
+        train_uids_ser = props.loc[props["_date"] <  cutoff, "user_id"]
+        train_users = all_users[all_users["user_id"].isin(train_uids_ser)]
+        val_users   = all_users[all_users["user_id"].isin(val_uids_ser)]
+        print(f"OOT split — cutoff: {cutoff.date()}  "
+              f"train={len(train_users):,}  val={len(val_users):,}")
+        print(f"Val class dist:\n{val_users['churn_status'].value_counts().to_string()}")
+    else:
+        train_users, val_users = train_test_split(
+            all_users, test_size=0.2, stratify=all_users["churn_status"], random_state=42
+        )
+
     train_uids = set(train_users["user_id"])
     val_uids   = set(val_users["user_id"])
 
@@ -345,6 +360,8 @@ def main() -> None:
                         help="Run Optuna hyperparameter search before final training")
     parser.add_argument("--tune-trials", type=int, default=30,
                         help="Number of Optuna trials (default: 30)")
+    parser.add_argument("--oot", action="store_true",
+                        help="Split train data by time (latest month → val) to simulate OOT")
     args = parser.parse_args()
 
     cfg = build_config(fast=args.fast)
@@ -357,6 +374,7 @@ def main() -> None:
         lgbm_trees=lgbm_trees,
         tune=args.tune,
         tune_trials=args.tune_trials,
+        oot=args.oot,
     )
 
     # Evaluate on labelled validation split (val_preds already computed during calibration)

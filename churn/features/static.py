@@ -29,18 +29,52 @@ class StaticFeatureExtractor:
     _EXPERIENCE_ORDER = {"beginner": 0, "intermediate": 1, "advanced": 2, "expert": 3}
     _CATEGORICAL_QUIZ = ["flow_type", "usage_plan", "frustration", "first_feature"]
 
+    # Verbose → canonical form mapping.
+    # The quiz UI changed over time: older cohorts got title-case verbose labels,
+    # newer cohorts get kebab-case abbreviated labels for the same concepts.
+    # Normalising before label encoding prevents the encoder from treating them
+    # as distinct categories and breaks the OOT distribution shift.
+    _QUIZ_NORMALISE: dict[str, dict[str, str]] = {
+        "frustration": {
+            "High cost of top models": "high-cost",
+            "Inconsistent results":    "inconsistent",
+            "Limited generations":     "limited",
+            "Hard to prompt":          "hard-prompt",
+            "AI is confusing to me":   "confusing",
+            "Other":                   "other",
+        },
+        "first_feature": {
+            "Video Generations":           "video-creation",
+            "Video Generation":            "video-creation",
+            "Image Generation":            "image-creation",
+            "Lipsync & Talking Avatars":   "talking-avatars",
+            "Upscale":                     "upscale",
+            "Viral Social Media Content":  "viral-effects",
+            "Image Editing & Inpaint":     "edit-image",
+        },
+    }
+
     def __init__(self) -> None:
         self._country_freq: dict[str, float] = {}
         self._label_encoders: dict[str, LabelEncoder] = {}
         self._sub_min_date: pd.Timestamp | None = None
+        self._sub_max_days: int = 10_000  # clip upper bound; set during fit
 
     # ------------------------------------------------------------------
     # FeatureExtractor protocol
     # ------------------------------------------------------------------
 
+    def _normalise_quiz(self, quiz: pd.DataFrame) -> pd.DataFrame:
+        """Apply canonical-form normalisation to quiz categoricals in-place."""
+        quiz = quiz.copy()
+        for col, mapping in self._QUIZ_NORMALISE.items():
+            if col in quiz.columns:
+                quiz[col] = quiz[col].replace(mapping)
+        return quiz
+
     def fit(self, data: RawData, labels: pd.Series | None = None) -> StaticFeatureExtractor:
         props = data["properties"]
-        quiz  = data["quiz"]
+        quiz  = self._normalise_quiz(data["quiz"])
 
         # Country frequency encoding — fitted on training distribution
         self._country_freq = (
@@ -54,11 +88,12 @@ class StaticFeatureExtractor:
                 le.fit(quiz[col].fillna("unknown"))
                 self._label_encoders[col] = le
 
-        # Subscription age anchor — earliest subscriber in training set
+        # Subscription age anchor — earliest/latest subscriber in training set
         if "subscription_start_date" in props.columns:
-            self._sub_min_date = (
-                pd.to_datetime(props["subscription_start_date"], utc=True, errors="coerce")
-                .min()
+            dates = pd.to_datetime(props["subscription_start_date"], utc=True, errors="coerce")
+            self._sub_min_date = dates.min()
+            self._sub_max_days = int(
+                (dates.max() - self._sub_min_date).days
             )
 
         return self
@@ -66,7 +101,7 @@ class StaticFeatureExtractor:
     def transform(self, data: RawData) -> pd.DataFrame:
         users  = data["users"][["user_id"]].copy()
         props  = data["properties"]
-        quiz   = data["quiz"]
+        quiz   = self._normalise_quiz(data["quiz"])
         purch  = data["purchases"]
         txat   = data["transactions"]
         gen    = data.get("generations", pd.DataFrame())
@@ -113,18 +148,9 @@ class StaticFeatureExtractor:
         else:
             df["country_freq"] = 0.0
 
-        # Subscription age (days since earliest user in training set)
-        df["sub_age_days"] = 0
-        if (
-            self._sub_min_date is not None
-            and "subscription_start_date" in props.columns
-        ):
-            dates = pd.to_datetime(
-                props["subscription_start_date"], utc=True, errors="coerce"
-            )
-            df["sub_age_days"] = (
-                (dates - self._sub_min_date).dt.days.fillna(0).clip(lower=0).astype(int)
-            )
+        # sub_age_days omitted: it's anchored to training-period start and is
+        # constant for all test users (all clip to training max), making it
+        # an OOT artifact that biases the classifier toward vol_churn.
         return df
 
     def _quiz_features(self, quiz: pd.DataFrame) -> pd.DataFrame:
@@ -322,6 +348,7 @@ class StaticFeatureExtractor:
                 "country_freq":   self._country_freq,
                 "label_encoders": self._label_encoders,
                 "sub_min_date":   self._sub_min_date,
+                "sub_max_days":   self._sub_max_days,
             },
             path,
         )
@@ -333,4 +360,5 @@ class StaticFeatureExtractor:
         obj._country_freq    = data["country_freq"]
         obj._label_encoders  = data["label_encoders"]
         obj._sub_min_date    = data.get("sub_min_date")
+        obj._sub_max_days    = data.get("sub_max_days", 10_000)
         return obj
