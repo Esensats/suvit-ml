@@ -21,8 +21,9 @@ from pathlib import Path
 
 import joblib
 import numpy as np
-from lightgbm import LGBMClassifier
+from lightgbm import LGBMClassifier, early_stopping as lgbm_early_stopping, log_evaluation
 from sklearn.metrics import f1_score
+from sklearn.model_selection import train_test_split
 
 from churn.domain import ChurnLabel
 
@@ -42,7 +43,7 @@ class TwoStageClassifier:
 
     def __init__(
         self,
-        n_estimators: int = 500,
+        n_estimators: int = 1000,
         learning_rate: float = 0.05,
         num_leaves: int = 63,
         min_child_samples: int = 20,
@@ -51,6 +52,7 @@ class TwoStageClassifier:
         random_state: int = 42,
         n_jobs: int = -1,
         verbose: int = -1,
+        early_stopping_rounds: int = 50,
     ) -> None:
         _shared = dict(
             n_estimators=n_estimators,
@@ -66,6 +68,7 @@ class TwoStageClassifier:
         )
         self._stage1 = LGBMClassifier(**_shared)   # not_churned vs churned
         self._stage2 = LGBMClassifier(**_shared)   # vol_churn vs invol_churn
+        self._early_stopping_rounds = early_stopping_rounds
         # Decision thresholds; defaults replicate argmax on raw proba
         self._t_churn: float = 0.5
         self._t_vol:   float = 0.5
@@ -76,12 +79,28 @@ class TwoStageClassifier:
 
     def fit(self, X: np.ndarray, y: np.ndarray) -> TwoStageClassifier:
         """y: array of ChurnLabel string values."""
-        y_s1 = (y != ChurnLabel.NOT_CHURNED.value).astype(int)
-        self._stage1.fit(X, y_s1)
+        _callbacks = [
+            lgbm_early_stopping(self._early_stopping_rounds, verbose=False),
+            log_evaluation(0),
+        ]
 
+        # Stage 1: not_churned vs churned
+        y_s1 = (y != ChurnLabel.NOT_CHURNED.value).astype(int)
+        X_tr1, X_ev1, y_tr1, y_ev1 = train_test_split(
+            X, y_s1, test_size=0.1, random_state=42, stratify=y_s1
+        )
+        self._stage1.fit(X_tr1, y_tr1, eval_set=[(X_ev1, y_ev1)], callbacks=_callbacks)
+        print(f"  Stage-1 best iteration: {self._stage1.best_iteration_}")
+
+        # Stage 2: vol_churn vs invol_churn (churned users only)
         churned = y != ChurnLabel.NOT_CHURNED.value
-        y_s2 = (y[churned] == ChurnLabel.VOL_CHURN.value).astype(int)
-        self._stage2.fit(X[churned], y_s2)
+        y_s2    = (y[churned] == ChurnLabel.VOL_CHURN.value).astype(int)
+        X_ch    = X[churned]
+        X_tr2, X_ev2, y_tr2, y_ev2 = train_test_split(
+            X_ch, y_s2, test_size=0.1, random_state=42, stratify=y_s2
+        )
+        self._stage2.fit(X_tr2, y_tr2, eval_set=[(X_ev2, y_ev2)], callbacks=_callbacks)
+        print(f"  Stage-2 best iteration: {self._stage2.best_iteration_}")
 
         return self
 

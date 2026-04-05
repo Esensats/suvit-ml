@@ -113,6 +113,27 @@ class TemporalFeatureExtractor:
             on="user_id", how="left",
         )
 
+        # Credit-usage slope: OLS coefficient of credits ~ day (vectorised, no apply())
+        # slope = (n·Σxy - Σx·Σy) / (n·Σx² - (Σx)²)
+        # Positive slope → user spending more credits over time (engaged).
+        # Negative slope → tapering off (leading indicator of vol_churn).
+        s = daily.copy()
+        s["_xy"] = s[_DAY_COL] * s["gen_credits"]
+        s["_xx"] = s[_DAY_COL] ** 2
+        slope_stats = s.groupby("user_id").agg(
+            _n=(_DAY_COL,      "count"),
+            _sx=(_DAY_COL,     "sum"),
+            _sy=("gen_credits", "sum"),
+            _sxy=("_xy",       "sum"),
+            _sxx=("_xx",       "sum"),
+        ).reset_index()
+        denom = slope_stats["_n"] * slope_stats["_sxx"] - slope_stats["_sx"] ** 2
+        slope_stats["gen_credit_slope"] = (
+            (slope_stats["_n"] * slope_stats["_sxy"] - slope_stats["_sx"] * slope_stats["_sy"])
+            / denom.clip(lower=1e-9)
+        )
+        feat = feat.merge(slope_stats[["user_id", "gen_credit_slope"]], on="user_id", how="left")
+
         return feat
 
     # ------------------------------------------------------------------

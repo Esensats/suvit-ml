@@ -89,6 +89,22 @@ class StaticFeatureExtractor:
 
     def _properties_features(self, props: pd.DataFrame) -> pd.DataFrame:
         df = props[["user_id"]].copy()
+
+        # Subscription plan — ordinal encoding (Basic=0 … Ultimate=3)
+        if "subscription_plan" in props.columns:
+            df["subscription_plan_ord"] = (
+                props["subscription_plan"].map(self._PLAN_ORDER).fillna(-1).astype(int)
+            )
+        else:
+            df["subscription_plan_ord"] = -1
+
+        # Country — frequency encoding (log-smoothed; unseen countries → 0)
+        if "country_code" in props.columns:
+            df["country_freq"] = props["country_code"].map(self._country_freq).fillna(0.0)
+        else:
+            df["country_freq"] = 0.0
+
+        # Subscription age (days since earliest user in training set)
         df["sub_age_days"] = 0
         if (
             self._sub_min_date is not None

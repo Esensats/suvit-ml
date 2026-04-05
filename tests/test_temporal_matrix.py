@@ -267,3 +267,39 @@ class TestTemporalFeatureExtractor:
         assert "tx_fail_rate_week1" in result.columns
         assert "tx_fail_rate_week2" in result.columns
         assert "tx_amount_ratio" in result.columns
+
+    def test_credit_slope_positive_for_increasing_usage(self):
+        """User spending more credits on later days → positive slope."""
+        data = make_raw_data(["u1"])
+        data["generations"] = pd.DataFrame([
+            {"user_id": "u1", "generation_id": "g1", "created_at": "1067-01-01",
+             "status": "completed", "credit_cost": 5,  "generation_type": "video"},
+            {"user_id": "u1", "generation_id": "g2", "created_at": "1067-01-08",
+             "status": "completed", "credit_cost": 20, "generation_type": "video"},
+            {"user_id": "u1", "generation_id": "g3", "created_at": "1067-01-14",
+             "status": "completed", "credit_cost": 50, "generation_type": "video"},
+        ])
+        ext = TemporalFeatureExtractor()
+        result = ext.transform(data)
+        assert result.loc[result["user_id"] == "u1", "gen_credit_slope"].iloc[0] > 0
+
+    def test_credit_slope_negative_for_decreasing_usage(self):
+        """User spending fewer credits on later days → negative slope."""
+        data = make_raw_data(["u1"])
+        data["generations"] = pd.DataFrame([
+            {"user_id": "u1", "generation_id": "g1", "created_at": "1067-01-01",
+             "status": "completed", "credit_cost": 50, "generation_type": "video"},
+            {"user_id": "u1", "generation_id": "g2", "created_at": "1067-01-08",
+             "status": "completed", "credit_cost": 20, "generation_type": "video"},
+            {"user_id": "u1", "generation_id": "g3", "created_at": "1067-01-14",
+             "status": "completed", "credit_cost": 5,  "generation_type": "video"},
+        ])
+        ext = TemporalFeatureExtractor()
+        result = ext.transform(data)
+        assert result.loc[result["user_id"] == "u1", "gen_credit_slope"].iloc[0] < 0
+
+    def test_credit_slope_column_present(self):
+        data = make_raw_data(["u1"])
+        ext = TemporalFeatureExtractor()
+        result = ext.transform(data)
+        assert "gen_credit_slope" in result.columns

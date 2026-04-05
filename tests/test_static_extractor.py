@@ -268,6 +268,63 @@ class TestFailureTimingFeatures:
         assert abs(result["failure_recency"].iloc[0] - 1.0) < 1e-6
 
 
+class TestSubscriptionPlanAndCountry:
+
+    def test_subscription_plan_ord_values(self):
+        """Basic=0, Creator=1, Pro=2, Ultimate=3."""
+        plan_map = {
+            "Higgsfield Basic": 0,
+            "Higgsfield Creator": 1,
+            "Higgsfield Pro": 2,
+            "Higgsfield Ultimate": 3,
+        }
+        for plan, expected in plan_map.items():
+            data = make_raw_data(["u1"])
+            data["properties"].loc[0, "subscription_plan"] = plan
+            ext = StaticFeatureExtractor()
+            ext.fit(data)
+            result = ext.transform(data)
+            assert result["subscription_plan_ord"].iloc[0] == expected, plan
+
+    def test_unknown_plan_gets_minus_one(self):
+        data = make_raw_data(["u1"])
+        data["properties"].loc[0, "subscription_plan"] = "Higgsfield Ghost"
+        ext = StaticFeatureExtractor()
+        ext.fit(data)
+        result = ext.transform(data)
+        assert result["subscription_plan_ord"].iloc[0] == -1
+
+    def test_country_freq_seen_country_positive(self):
+        """Country that appears in training data should get a positive frequency."""
+        data = make_raw_data(["u1", "u2"])
+        data["properties"]["country_code"] = "US"
+        ext = StaticFeatureExtractor()
+        ext.fit(data)
+        result = ext.transform(data)
+        assert result["country_freq"].iloc[0] > 0.0
+
+    def test_country_freq_unseen_country_zero(self):
+        """Country not in training set should get frequency=0."""
+        train_data = make_raw_data(["u1"])
+        train_data["properties"].loc[0, "country_code"] = "US"
+        ext = StaticFeatureExtractor()
+        ext.fit(train_data)
+
+        # Inference on user from a country not in training
+        infer_data = make_raw_data(["u2"])
+        infer_data["properties"].loc[0, "country_code"] = "ZZ"
+        result = ext.transform(infer_data)
+        assert result["country_freq"].iloc[0] == 0.0
+
+    def test_plan_and_country_in_output_columns(self):
+        data = make_raw_data(["u1"])
+        ext = StaticFeatureExtractor()
+        ext.fit(data)
+        result = ext.transform(data)
+        assert "subscription_plan_ord" in result.columns
+        assert "country_freq" in result.columns
+
+
 class TestZeroGenActivity:
 
     def test_user_with_no_generations_flagged(self):

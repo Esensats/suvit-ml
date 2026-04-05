@@ -23,6 +23,7 @@ from sklearn.metrics import (
 )
 from sklearn.preprocessing import label_binarize
 
+from churn.classification.ensemble import EnsembleTwoStageClassifier
 from churn.classification.lgbm import LGBMChurnClassifier
 from churn.classification.mlp import MLPClassifier
 from churn.classification.twostage import TwoStageClassifier
@@ -263,7 +264,7 @@ def main() -> None:
 
     cfg = build_config(fast=args.fast)
 
-    lgbm_trees = 100 if args.fast else 500
+    lgbm_trees = 100 if args.fast else 1000
     t0 = time.time()
     inference, summary, val_data, val_preds = train(cfg, classifier=args.classifier, lgbm_trees=lgbm_trees)
 
