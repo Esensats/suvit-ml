@@ -9,11 +9,10 @@ Joint probability decomposition:
     P(invol_churn) = P(churned) × P(invol | churned)
     P(not_churned) = 1 - P(churned)
 
-Benefits over a single 3-class head:
-- Stage 2 always sees a 50/50 binary problem regardless of global class balance.
-- Stage 2 features can specialise on payment vs. behaviour signals.
-- Errors in Stage 1 are the only propagation risk; Stage 1 (churned/not) is an
-  easier problem than the full 3-way split.
+The probabilistic chaining dilutes churned classes at the argmax boundary:
+p_not wins whenever p_churned < ~0.67 (for equal vol/invol split), vs.
+the intuitive 0.50 threshold.  calibrate() finds the optimal decision
+thresholds on a held-out validation set to recover Macro F1.
 """
 
 from __future__ import annotations
@@ -23,6 +22,7 @@ from pathlib import Path
 import joblib
 import numpy as np
 from lightgbm import LGBMClassifier
+from sklearn.metrics import f1_score
 
 from churn.domain import ChurnLabel
 
@@ -33,6 +33,11 @@ class TwoStageClassifier:
 
     Stage 1 separates not_churned from {vol_churn, invol_churn}.
     Stage 2 separates vol_churn from invol_churn within the churned population.
+
+    After calling calibrate(), predict_labels() uses optimised decision
+    thresholds rather than argmax, which substantially improves Macro F1.
+    predict_proba() always returns the raw joint probabilities (unaffected
+    by calibration) so PR-AUC is computed on the true probability scores.
     """
 
     def __init__(
@@ -61,62 +66,135 @@ class TwoStageClassifier:
         )
         self._stage1 = LGBMClassifier(**_shared)   # not_churned vs churned
         self._stage2 = LGBMClassifier(**_shared)   # vol_churn vs invol_churn
+        # Decision thresholds; defaults replicate argmax on raw proba
+        self._t_churn: float = 0.5
+        self._t_vol:   float = 0.5
 
     # ------------------------------------------------------------------
     # ChurnClassifier protocol
     # ------------------------------------------------------------------
 
     def fit(self, X: np.ndarray, y: np.ndarray) -> TwoStageClassifier:
-        """
-        y: array of ChurnLabel string values
-           ("not_churned", "vol_churn", "invol_churn").
-        """
-        # Stage 1: 0 = not_churned, 1 = churned
+        """y: array of ChurnLabel string values."""
         y_s1 = (y != ChurnLabel.NOT_CHURNED.value).astype(int)
         self._stage1.fit(X, y_s1)
 
-        # Stage 2: 1 = vol_churn, 0 = invol_churn  (churned users only)
         churned = y != ChurnLabel.NOT_CHURNED.value
-        X_ch = X[churned]
-        y_ch = y[churned]
-        y_s2 = (y_ch == ChurnLabel.VOL_CHURN.value).astype(int)
-        self._stage2.fit(X_ch, y_s2)
+        y_s2 = (y[churned] == ChurnLabel.VOL_CHURN.value).astype(int)
+        self._stage2.fit(X[churned], y_s2)
 
         return self
 
     def predict_proba(self, X: np.ndarray) -> np.ndarray:
         """
-        Returns (N, 3): columns are [not_churned, vol_churn, invol_churn].
-
-        P(churned)     from stage 1.
-        P(vol|churned) from stage 2 (applied to ALL rows; stage 1 gates the weight).
+        Returns (N, 3) raw joint probabilities: [not_churned, vol_churn, invol_churn].
+        These are NOT threshold-adjusted — use predict_labels() for classification.
         """
         import warnings
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="X does not have valid feature names")
-            s1 = self._stage1.predict_proba(X)   # [:, 1] = P(churned)
-            s2 = self._stage2.predict_proba(X)   # [:, 1] = P(vol|churned)
+            s1 = self._stage1.predict_proba(X)
+            s2 = self._stage2.predict_proba(X)
 
-        # LGBMClassifier with binary labels sorts classes as [0, 1]
-        p_churned           = s1[:, 1]
+        p_churned = s1[:, 1]
         p_vol_given_churned = s2[:, 1]
 
-        p_not_churned = 1.0 - p_churned
-        p_vol         = p_churned * p_vol_given_churned
-        p_invol       = p_churned * (1.0 - p_vol_given_churned)
+        return np.column_stack([
+            1.0 - p_churned,
+            p_churned * p_vol_given_churned,
+            p_churned * (1.0 - p_vol_given_churned),
+        ])
 
-        return np.column_stack([p_not_churned, p_vol, p_invol])
+    # ------------------------------------------------------------------
+    # Threshold calibration
+    # ------------------------------------------------------------------
+
+    def calibrate(self, proba_val: np.ndarray, y_val: np.ndarray) -> TwoStageClassifier:
+        """
+        Grid-search t_churn × t_vol to maximise Macro F1 on a held-out set.
+
+        proba_val : (N, 3) output of predict_proba() on the validation set
+        y_val     : (N,) array of true ChurnLabel string values
+
+        Sets self._t_churn and self._t_vol; returns self for chaining.
+        """
+        t_churn_grid = np.arange(0.20, 0.65, 0.025)
+        t_vol_grid   = np.arange(0.35, 0.66, 0.025)
+
+        best_f1  = -1.0
+        best_tc  = self._t_churn
+        best_tv  = self._t_vol
+
+        p_churned = proba_val[:, 1] + proba_val[:, 2]   # precompute once
+        p_vol_ratio = proba_val[:, 1] / (p_churned + 1e-9)
+
+        for tc in t_churn_grid:
+            is_churned = p_churned >= tc
+            for tv in t_vol_grid:
+                preds = np.where(
+                    ~is_churned,
+                    ChurnLabel.NOT_CHURNED.value,
+                    np.where(
+                        p_vol_ratio >= tv,
+                        ChurnLabel.VOL_CHURN.value,
+                        ChurnLabel.INVOL_CHURN.value,
+                    ),
+                )
+                f1 = f1_score(y_val, preds, average="macro", zero_division=0)
+                if f1 > best_f1:
+                    best_f1 = f1
+                    best_tc = tc
+                    best_tv = tv
+
+        self._t_churn = float(best_tc)
+        self._t_vol   = float(best_tv)
+        print(
+            f"Calibrated thresholds: t_churn={self._t_churn:.3f}  "
+            f"t_vol={self._t_vol:.3f}  val Macro F1={best_f1:.4f}"
+        )
+        return self
+
+    def predict_labels(self, proba: np.ndarray) -> np.ndarray:
+        """
+        Apply calibrated thresholds to a (N, 3) probability array.
+        Returns (N,) array of ChurnLabel value strings.
+        """
+        p_churned   = proba[:, 1] + proba[:, 2]
+        p_vol_ratio = proba[:, 1] / (p_churned + 1e-9)
+        return np.where(
+            p_churned < self._t_churn,
+            ChurnLabel.NOT_CHURNED.value,
+            np.where(
+                p_vol_ratio >= self._t_vol,
+                ChurnLabel.VOL_CHURN.value,
+                ChurnLabel.INVOL_CHURN.value,
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # Persistence
+    # ------------------------------------------------------------------
 
     def save(self, path: str | Path) -> None:
         path = Path(path)
         path.mkdir(parents=True, exist_ok=True)
-        joblib.dump({"stage1": self._stage1, "stage2": self._stage2}, path / "model.joblib")
+        joblib.dump(
+            {
+                "stage1":   self._stage1,
+                "stage2":   self._stage2,
+                "t_churn":  self._t_churn,
+                "t_vol":    self._t_vol,
+            },
+            path / "model.joblib",
+        )
 
     @classmethod
     def load(cls, path: str | Path) -> TwoStageClassifier:
         path = Path(path)
         data = joblib.load(path / "model.joblib")
         obj  = cls.__new__(cls)
-        obj._stage1 = data["stage1"]
-        obj._stage2 = data["stage2"]
+        obj._stage1   = data["stage1"]
+        obj._stage2   = data["stage2"]
+        obj._t_churn  = data.get("t_churn", 0.5)
+        obj._t_vol    = data.get("t_vol",   0.5)
         return obj

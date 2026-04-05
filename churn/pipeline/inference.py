@@ -142,13 +142,16 @@ class InferencePipeline:
             X = self._scaler.transform(X).astype(np.float32)
 
         # Classify
-        proba = self._classifier.predict_proba(X)[0]   # (3,)
+        proba = self._classifier.predict_proba(X)   # (1, 3)
         label_proba = {
-            ChurnLabel.NOT_CHURNED: float(proba[0]),
-            ChurnLabel.VOL_CHURN:   float(proba[1]),
-            ChurnLabel.INVOL_CHURN: float(proba[2]),
+            ChurnLabel.NOT_CHURNED: float(proba[0, 0]),
+            ChurnLabel.VOL_CHURN:   float(proba[0, 1]),
+            ChurnLabel.INVOL_CHURN: float(proba[0, 2]),
         }
-        predicted_label = max(label_proba, key=lambda k: label_proba[k])
+        if hasattr(self._classifier, "predict_labels"):
+            predicted_label = ChurnLabel(self._classifier.predict_labels(proba)[0])
+        else:
+            predicted_label = max(label_proba, key=lambda k: label_proba[k])
         churn_prob = 1.0 - label_proba[ChurnLabel.NOT_CHURNED]
 
         # Cluster assignment
@@ -217,12 +220,17 @@ class InferencePipeline:
         cluster_labels = self._clusterer.predict(reduced)
         profiles = self._clusterer.profiles()
 
-        label_names = [ChurnLabel.NOT_CHURNED, ChurnLabel.VOL_CHURN, ChurnLabel.INVOL_CHURN]
+        # Use calibrated thresholds if available, else argmax
+        if hasattr(self._classifier, "predict_labels"):
+            label_strs = self._classifier.predict_labels(proba)   # (N,) str
+        else:
+            label_names = [ChurnLabel.NOT_CHURNED, ChurnLabel.VOL_CHURN, ChurnLabel.INVOL_CHURN]
+            label_strs = [label_names[int(p.argmax())].value for p in proba]
+
         records = []
         for i, uid in enumerate(uid_order):
             p = proba[i]
-            pred_idx = int(p.argmax())
-            predicted_label = label_names[pred_idx]
+            predicted_label = ChurnLabel(label_strs[i])
             churn_prob = 1.0 - float(p[0])
             cid = int(cluster_labels[i])
             profile = profiles.get(cid)

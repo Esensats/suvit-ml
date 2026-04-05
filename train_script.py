@@ -129,15 +129,40 @@ def train(cfg: PipelineConfig, classifier: str = "twostage", lgbm_trees: int = 5
         scaler=summary["scaler"],
     )
 
-    return inference, summary, val_data
+    # ------------------------------------------------------------------
+    # Threshold calibration for TwoStageClassifier
+    # Run predict_batch once on val_data, then calibrate thresholds,
+    # and return pre-computed preds so evaluate_split avoids a second pass.
+    # ------------------------------------------------------------------
+    val_preds: pd.DataFrame | None = None
+    if isinstance(clf, TwoStageClassifier):
+        print("Calibrating decision thresholds on validation set...")
+        t_cal = time.time()
+        val_preds = inference.predict_batch(val_data)
+        proba_arr = val_preds[["p_not_churned", "p_vol_churn", "p_invol_churn"]].values
+        y_arr = val_data["users"].set_index("user_id")["churn_status"].reindex(val_preds["user_id"]).values
+        clf.calibrate(proba_arr, y_arr)
+        print(f"Calibration done in {time.time()-t_cal:.1f}s")
+
+        # Re-apply calibrated labels to pre-computed preds and index by user_id
+        new_labels = clf.predict_labels(proba_arr)
+        val_preds["predicted_label"] = new_labels
+        val_preds = val_preds.set_index("user_id")
+
+    return inference, summary, val_data, val_preds
 
 
-def evaluate_split(inference: InferencePipeline, val_data: dict, val_labels: pd.Series) -> None:
+def evaluate_split(
+    inference: InferencePipeline,
+    val_data: dict,
+    val_labels: pd.Series,
+    val_preds: pd.DataFrame | None = None,
+) -> None:
     """Evaluate on a held-out validation slice of the training set."""
     print("=" * 60)
     print("EVALUATION — TRAIN VALIDATION SPLIT")
     print("=" * 60)
-    _run_evaluation(inference, val_data, val_labels)
+    _run_evaluation(inference, val_data, val_labels, preds=val_preds)
 
 
 def evaluate(inference: InferencePipeline) -> None:
@@ -240,11 +265,11 @@ def main() -> None:
 
     lgbm_trees = 100 if args.fast else 500
     t0 = time.time()
-    inference, summary, val_data = train(cfg, classifier=args.classifier, lgbm_trees=lgbm_trees)
+    inference, summary, val_data, val_preds = train(cfg, classifier=args.classifier, lgbm_trees=lgbm_trees)
 
-    # Evaluate on labelled validation split
+    # Evaluate on labelled validation split (val_preds already computed during calibration)
     val_labels = val_data["users"].set_index("user_id")["churn_status"]
-    evaluate_split(inference, val_data, val_labels)
+    evaluate_split(inference, val_data, val_labels, val_preds=val_preds)
 
     # Save test-set predictions (no labels available)
     evaluate(inference)

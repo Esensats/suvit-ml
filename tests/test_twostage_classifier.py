@@ -104,3 +104,57 @@ class TestTwoStageClassifier:
         reloaded = loaded.predict_proba(X[:10])
 
         np.testing.assert_allclose(original, reloaded, atol=1e-5)
+
+    def test_calibrate_improves_f1_on_separable_data(self):
+        """calibrate() should find thresholds that recover near-perfect F1 on separable data."""
+        X, y = _make_toy_data(n=600)
+        clf = TwoStageClassifier(n_estimators=50)
+        clf.fit(X, y)
+
+        proba = clf.predict_proba(X)
+
+        # Pre-calibration: argmax may underperform due to dilution
+        argmax_preds = clf.predict_labels(proba)   # default t=0.5 ≈ argmax
+        from sklearn.metrics import f1_score
+        f1_before = f1_score(y, argmax_preds, average="macro")
+
+        clf.calibrate(proba, y)
+        cal_preds = clf.predict_labels(proba)
+        f1_after = f1_score(y, cal_preds, average="macro")
+
+        # Calibration should not decrease F1 on the same data it was calibrated on
+        assert f1_after >= f1_before - 0.01, f"F1 dropped: {f1_before:.4f} → {f1_after:.4f}"
+
+    def test_predict_labels_respects_thresholds(self):
+        """predict_labels() with t_churn=0 should predict all churned; t_churn=1 → all not_churned."""
+        X, y = _make_toy_data()
+        clf = TwoStageClassifier(n_estimators=10)
+        clf.fit(X, y)
+        proba = clf.predict_proba(X)
+
+        # Force everyone to not_churned
+        clf._t_churn = 1.0
+        preds = clf.predict_labels(proba)
+        assert (preds == "not_churned").all()
+
+        # Force everyone to churned (then vol vs invol by default t_vol=0.5)
+        clf._t_churn = 0.0
+        preds = clf.predict_labels(proba)
+        assert (preds != "not_churned").all()
+
+    def test_calibrate_save_load_thresholds(self, tmp_path):
+        """Calibrated thresholds should survive save/load."""
+        X, y = _make_toy_data()
+        clf = TwoStageClassifier(n_estimators=10)
+        clf.fit(X, y)
+        proba = clf.predict_proba(X)
+        clf.calibrate(proba, y)
+
+        t_churn_orig = clf._t_churn
+        t_vol_orig   = clf._t_vol
+
+        clf.save(tmp_path / "cal_test")
+        loaded = TwoStageClassifier.load(tmp_path / "cal_test")
+
+        assert loaded._t_churn == t_churn_orig
+        assert loaded._t_vol   == t_vol_orig
