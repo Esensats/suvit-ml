@@ -209,6 +209,8 @@ class InferencePipeline:
         full_df = full_df.reindex(columns=self._feature_cols, fill_value=0)
 
         X = full_df.values.astype(np.float32)
+        if self._scaler is not None:
+            X = self._scaler.transform(X).astype(np.float32)
 
         proba   = self._classifier.predict_proba(X)        # (N, 3)
         reduced = self._reducer.transform(X)

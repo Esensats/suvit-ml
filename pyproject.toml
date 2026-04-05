@@ -19,5 +19,12 @@ dependencies = [
     "tqdm",
 ]
 
+[project.optional-dependencies]
+dev = ["pytest", "pytest-cov"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["churn"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"
