@@ -130,15 +130,15 @@ class TwoStageClassifier:
 
     def calibrate(self, proba_val: np.ndarray, y_val: np.ndarray) -> TwoStageClassifier:
         """
-        Grid-search t_churn × t_vol to maximise Macro F1 on a held-out set.
+        Grid-search t_churn × t_vol to maximise Weighted F1 on a held-out set.
 
         proba_val : (N, 3) output of predict_proba() on the validation set
         y_val     : (N,) array of true ChurnLabel string values
 
         Sets self._t_churn and self._t_vol; returns self for chaining.
         """
-        t_churn_grid = np.arange(0.20, 0.65, 0.025)
-        t_vol_grid   = np.arange(0.35, 0.66, 0.025)
+        t_churn_grid = np.arange(0.20, 0.75, 0.025)
+        t_vol_grid   = np.arange(0.30, 0.71, 0.025)
 
         best_f1  = -1.0
         best_tc  = self._t_churn
@@ -159,7 +159,7 @@ class TwoStageClassifier:
                         ChurnLabel.INVOL_CHURN.value,
                     ),
                 )
-                f1 = f1_score(y_val, preds, average="macro", zero_division=0)
+                f1 = f1_score(y_val, preds, average="weighted", zero_division=0)
                 if f1 > best_f1:
                     best_f1 = f1
                     best_tc = tc
@@ -169,7 +169,7 @@ class TwoStageClassifier:
         self._t_vol   = float(best_tv)
         print(
             f"Calibrated thresholds: t_churn={self._t_churn:.3f}  "
-            f"t_vol={self._t_vol:.3f}  val Macro F1={best_f1:.4f}"
+            f"t_vol={self._t_vol:.3f}  val Weighted F1={best_f1:.4f}"
         )
         return self
 

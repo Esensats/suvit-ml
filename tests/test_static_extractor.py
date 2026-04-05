@@ -325,6 +325,69 @@ class TestSubscriptionPlanAndCountry:
         assert "country_freq" in result.columns
 
 
+class TestEngagementAtFailure:
+
+    def _make_txat_with_failure(self, user_id: str, fail_date: str) -> pd.DataFrame:
+        return pd.DataFrame([
+            {"user_id": user_id, "transaction_id": "t0", "transaction_time": fail_date,
+             "failure_code": "card_declined", "card_country": "US",
+             "billing_address_country": "US", "card_brand": "Visa",
+             "is_prepaid": False, "is_virtual": False, "is_business": False, "amount_in_usd": 0.0},
+        ])
+
+    def test_active_at_failure_when_gen_on_same_day(self):
+        """Generation on the same day as failure → active_at_failure=1."""
+        data = make_raw_data(["u1"])
+        data["transactions"] = self._make_txat_with_failure("u1", "1067-01-05")
+        data["generations"] = pd.DataFrame([
+            {"user_id": "u1", "generation_id": "g1", "created_at": "1067-01-05",
+             "status": "completed", "credit_cost": 10, "generation_type": "video"},
+        ])
+        ext = StaticFeatureExtractor()
+        ext.fit(data)
+        result = ext.transform(data)
+        assert result["active_at_failure"].iloc[0] == 1
+        assert result["gens_on_last_fail_day"].iloc[0] == 1
+
+    def test_inactive_at_failure_when_no_gens_nearby(self):
+        """No generations near failure date → active_at_failure=0."""
+        data = make_raw_data(["u1"])
+        data["transactions"] = self._make_txat_with_failure("u1", "1067-01-10")
+        data["generations"] = pd.DataFrame([
+            {"user_id": "u1", "generation_id": "g1", "created_at": "1067-01-01",
+             "status": "completed", "credit_cost": 10, "generation_type": "video"},
+        ])
+        ext = StaticFeatureExtractor()
+        ext.fit(data)
+        result = ext.transform(data)
+        assert result["active_at_failure"].iloc[0] == 0
+        assert result["gens_on_last_fail_day"].iloc[0] == 0
+
+    def test_no_failures_gives_zeros(self):
+        """User with no payment failures → all engagement-at-failure features = 0."""
+        data = make_raw_data(["u1"])  # default txat has no failures
+        ext = StaticFeatureExtractor()
+        ext.fit(data)
+        result = ext.transform(data)
+        assert result["active_at_failure"].iloc[0] == 0
+        assert result["gens_on_last_fail_day"].iloc[0] == 0
+        assert result["gens_3d_around_last_fail"].iloc[0] == 0
+
+    def test_interaction_plan_x_active_at_failure(self):
+        """plan_x_active_at_failure = plan_ord × active_at_failure."""
+        data = make_raw_data(["u1"])
+        data["properties"].loc[0, "subscription_plan"] = "Higgsfield Ultimate"  # ord=3
+        data["transactions"] = self._make_txat_with_failure("u1", "1067-01-05")
+        data["generations"] = pd.DataFrame([
+            {"user_id": "u1", "generation_id": "g1", "created_at": "1067-01-05",
+             "status": "completed", "credit_cost": 10, "generation_type": "video"},
+        ])
+        ext = StaticFeatureExtractor()
+        ext.fit(data)
+        result = ext.transform(data)
+        assert result["plan_x_active_at_failure"].iloc[0] == 3  # 3 × 1
+
+
 class TestZeroGenActivity:
 
     def test_user_with_no_generations_flagged(self):

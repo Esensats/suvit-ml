@@ -76,12 +76,21 @@ class StaticFeatureExtractor:
         feat = feat.merge(self._quiz_features(quiz),        on="user_id", how="left")
         feat = feat.merge(self._purchase_features(purch),   on="user_id", how="left")
         feat = feat.merge(self._payment_features(txat),     on="user_id", how="left")
+        feat = feat.merge(self._engagement_at_failure(txat, gen), on="user_id", how="left")
 
         # Zero-generation-activity flag: users never seen in the generations table
         gen_uids = set(gen["user_id"].unique()) if not gen.empty else set()
         feat["has_zero_gen_activity"] = (~feat["user_id"].isin(gen_uids)).astype(int)
 
-        return feat.fillna(0)
+        feat = feat.fillna(0)
+
+        # Interaction features (computed after fillna so all values are numeric)
+        # High-plan user + payment failure → strong invol_churn signal
+        # High-plan user + active at failure → "wanted to stay but couldn't pay"
+        feat["plan_x_failure_rate"]      = feat["subscription_plan_ord"] * feat["failure_rate"]
+        feat["plan_x_active_at_failure"] = feat["subscription_plan_ord"] * feat["active_at_failure"]
+
+        return feat
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -227,6 +236,85 @@ class StaticFeatureExtractor:
                 agg[col] = 0
 
         return agg
+
+    def _engagement_at_failure(
+        self, txat: pd.DataFrame, gen: pd.DataFrame
+    ) -> pd.DataFrame:
+        """
+        Was the user actively generating content around their most recent payment failure?
+
+        Invol-churners typically had normal/high activity when the payment failed —
+        they wanted to stay but couldn't pay.  Vol-churners were already disengaged
+        before any payment event.
+
+        Features:
+          gens_on_last_fail_day     — generations on the exact calendar day of last failure
+          gens_3d_around_last_fail  — generations within ±1 day of last failure
+          active_at_failure         — binary flag (gens_3d > 0)
+        """
+        _COLS = ["user_id", "gens_on_last_fail_day", "gens_3d_around_last_fail", "active_at_failure"]
+
+        if txat.empty:
+            return pd.DataFrame(columns=_COLS)
+
+        t = txat.copy()
+        t["_time"] = pd.to_datetime(t["transaction_time"], utc=True, errors="coerce")
+        failures = t[t["failure_code"].notna()].copy()
+
+        if failures.empty:
+            return pd.DataFrame(columns=_COLS)
+
+        # Most recent failure date (normalised to calendar day) per user
+        last_fail = (
+            failures.groupby("user_id")["_time"]
+            .max()
+            .dt.normalize()
+            .rename("_last_fail_date")
+            .reset_index()
+        )
+
+        if gen.empty:
+            last_fail["gens_on_last_fail_day"]    = 0
+            last_fail["gens_3d_around_last_fail"] = 0
+            last_fail["active_at_failure"]        = 0
+            return last_fail[_COLS]
+
+        # Daily generation counts per user (calendar day)
+        g = gen.copy()
+        g["_gdate"] = pd.to_datetime(g["created_at"], utc=True, errors="coerce").dt.normalize()
+        daily_gens = (
+            g.groupby(["user_id", "_gdate"])
+            .size()
+            .reset_index(name="n_gens")
+        )
+
+        # Join failure dates with daily gen counts; compute day delta
+        merged = last_fail.merge(daily_gens, on="user_id", how="left")
+        merged["_delta"] = (
+            (merged["_gdate"] - merged["_last_fail_date"])
+            .dt.days.abs()
+            .fillna(999)
+        )
+
+        on_day = (
+            merged[merged["_delta"] == 0]
+            .groupby("user_id")["n_gens"].sum()
+            .rename("gens_on_last_fail_day")
+            .reset_index()
+        )
+        within_1day = (
+            merged[merged["_delta"] <= 1]
+            .groupby("user_id")["n_gens"].sum()
+            .rename("gens_3d_around_last_fail")
+            .reset_index()
+        )
+
+        result = last_fail[["user_id"]].merge(on_day,     on="user_id", how="left")
+        result = result.merge(within_1day, on="user_id", how="left")
+        result["gens_on_last_fail_day"]    = result["gens_on_last_fail_day"].fillna(0)
+        result["gens_3d_around_last_fail"] = result["gens_3d_around_last_fail"].fillna(0)
+        result["active_at_failure"]        = (result["gens_3d_around_last_fail"] > 0).astype(int)
+        return result[_COLS]
 
     def save(self, path: str | Path) -> None:
         joblib.dump(

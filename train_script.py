@@ -256,8 +256,10 @@ def _run_evaluation(
     # labels= forces sklearn to use our order instead of alphabetical sort
     print(classification_report(y_true, y_pred, labels=classes, target_names=classes, digits=3))
 
-    macro_f1 = f1_score(y_true, y_pred, average="macro")
-    print(f"Macro F1:  {macro_f1:.4f}")
+    macro_f1    = f1_score(y_true, y_pred, average="macro")
+    weighted_f1 = f1_score(y_true, y_pred, average="weighted")
+    print(f"Macro F1:    {macro_f1:.4f}")
+    print(f"Weighted F1: {weighted_f1:.4f}")
 
     y_bin   = label_binarize(y_true, classes=classes)
     y_score = labelled[["p_not_churned", "p_vol_churn", "p_invol_churn"]].values
@@ -317,7 +319,7 @@ def tune_classifier(
         proba = clf.predict_proba(X_val)
         clf.calibrate(proba, y_val)
         labels = clf.predict_labels(proba)
-        return float(f1_score(y_val, labels, average="macro"))
+        return float(f1_score(y_val, labels, average="weighted"))
 
     study = optuna.create_study(
         direction="maximize",
