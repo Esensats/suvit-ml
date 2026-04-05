@@ -175,6 +175,41 @@ class InferencePipeline:
             embedding=mu[0].tolist(),
         )
 
+    def compute_features(self, data: dict[str, pd.DataFrame]) -> tuple[np.ndarray, list[str]]:
+        """
+        Return the scaled feature matrix (X) and uid_order for a RawData dict.
+        Used by hyperparameter tuning to avoid re-running VAE/UMAP per trial.
+        """
+        feat_df = self._features.transform(data)
+        feat_df = feat_df.drop_duplicates(subset="user_id").set_index("user_id")
+
+        matrices, uid_order = self._builder.transform(data)
+        feat_df = feat_df.reindex(uid_order)
+
+        flat = matrices.reshape(len(uid_order), -1).astype(np.float32)
+        flat_norm = (flat - self._flat_mean) / self._flat_std
+        mu, sigma = self._encoder.encode(flat_norm)
+
+        embed_df = pd.DataFrame(
+            np.concatenate([mu, sigma], axis=1),
+            index=uid_order,
+            columns=(
+                [f"vae_mu_{i}"    for i in range(mu.shape[1])] +
+                [f"vae_sigma_{i}" for i in range(sigma.shape[1])]
+            ),
+        )
+
+        full_df = feat_df.join(embed_df, how="left").fillna(0)
+        for col in self._feature_cols:
+            if col not in full_df.columns:
+                full_df[col] = 0.0
+        full_df = full_df.reindex(columns=self._feature_cols, fill_value=0)
+
+        X = full_df.values.astype(np.float32)
+        if self._scaler is not None:
+            X = self._scaler.transform(X).astype(np.float32)
+        return X, uid_order
+
     def predict_batch(self, data: dict[str, pd.DataFrame]) -> pd.DataFrame:
         """
         Batch equivalent of predict() — processes a full RawData dict at once.
@@ -291,10 +326,14 @@ class InferencePipeline:
         scaler     = _joblib.load(arts / "scaler.joblib") if (arts / "scaler.joblib").exists() else None
 
         # Detect classifier type from saved directory
+        ensemble_path = arts / "ensemble"
         twostage_path = arts / "twostage"
         lgbm_path     = arts / "lgbm"
         mlp_path      = arts / "mlp"
-        if twostage_path.exists():
+        if ensemble_path.exists():
+            from churn.classification.ensemble import EnsembleTwoStageClassifier
+            classifier = EnsembleTwoStageClassifier.load(ensemble_path)
+        elif twostage_path.exists():
             from churn.classification.twostage import TwoStageClassifier
             classifier = TwoStageClassifier.load(twostage_path)
         elif lgbm_path.exists():

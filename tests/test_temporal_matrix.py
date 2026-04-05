@@ -303,3 +303,38 @@ class TestTemporalFeatureExtractor:
         ext = TemporalFeatureExtractor()
         result = ext.transform(data)
         assert "gen_credit_slope" in result.columns
+
+    def test_gen_diversity_columns_present(self):
+        data = make_raw_data(["u1"])
+        ext = TemporalFeatureExtractor()
+        result = ext.transform(data)
+        assert "gen_n_distinct_types" in result.columns
+        assert "gen_pct_video" in result.columns
+        assert "gen_pct_image" in result.columns
+
+    def test_gen_pct_video_correct(self):
+        """3 video + 1 image → pct_video=0.75, pct_image=0.25."""
+        data = make_raw_data(["u1"])
+        data["generations"] = pd.DataFrame([
+            {"user_id": "u1", "generation_id": f"g{i}", "created_at": "1067-01-01",
+             "status": "completed", "credit_cost": 10,
+             "generation_type": "video" if i < 3 else "image"}
+            for i in range(4)
+        ])
+        ext = TemporalFeatureExtractor()
+        result = ext.transform(data)
+        row = result[result["user_id"] == "u1"].iloc[0]
+        assert abs(row["gen_pct_video"] - 0.75) < 1e-6
+        assert abs(row["gen_pct_image"] - 0.25) < 1e-6
+
+    def test_gen_n_distinct_types_single(self):
+        """All video generations → n_distinct_types=1."""
+        data = make_raw_data(["u1"])
+        data["generations"] = pd.DataFrame([
+            {"user_id": "u1", "generation_id": f"g{i}", "created_at": "1067-01-01",
+             "status": "completed", "credit_cost": 10, "generation_type": "video"}
+            for i in range(5)
+        ])
+        ext = TemporalFeatureExtractor()
+        result = ext.transform(data)
+        assert result[result["user_id"] == "u1"]["gen_n_distinct_types"].iloc[0] == 1

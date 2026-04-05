@@ -160,9 +160,12 @@ class TrainingPipeline:
         self._reducer.save(artifacts / "umap.joblib")
         self._clusterer.save(artifacts / "hdbscan.joblib")
         # Save under a name matching the classifier type so from_artifacts can detect it
+        from churn.classification.ensemble import EnsembleTwoStageClassifier
         from churn.classification.lgbm import LGBMChurnClassifier
         from churn.classification.twostage import TwoStageClassifier
-        if isinstance(self._classifier, TwoStageClassifier):
+        if isinstance(self._classifier, EnsembleTwoStageClassifier):
+            clf_dir = "ensemble"
+        elif isinstance(self._classifier, TwoStageClassifier):
             clf_dir = "twostage"
         elif isinstance(self._classifier, LGBMChurnClassifier):
             clf_dir = "lgbm"

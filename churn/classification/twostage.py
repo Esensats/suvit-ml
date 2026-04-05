@@ -44,11 +44,11 @@ class TwoStageClassifier:
     def __init__(
         self,
         n_estimators: int = 1000,
-        learning_rate: float = 0.05,
-        num_leaves: int = 63,
-        min_child_samples: int = 20,
-        subsample: float = 0.8,
-        colsample_bytree: float = 0.8,
+        learning_rate: float = 0.0124,   # Optuna best
+        num_leaves: int = 129,           # Optuna best
+        min_child_samples: int = 57,     # Optuna best
+        subsample: float = 0.703,        # Optuna best
+        colsample_bytree: float = 0.687, # Optuna best
         random_state: int = 42,
         n_jobs: int = -1,
         verbose: int = -1,

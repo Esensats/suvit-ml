@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import time
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -50,7 +51,13 @@ def build_config(fast: bool, use_lgbm: bool = True) -> PipelineConfig:
     return PipelineConfig()
 
 
-def train(cfg: PipelineConfig, classifier: str = "twostage", lgbm_trees: int = 500) -> tuple[InferencePipeline, dict, dict]:
+def train(
+    cfg: PipelineConfig,
+    classifier: str = "twostage",
+    lgbm_trees: int = 1000,
+    tune: bool = False,
+    tune_trials: int = 30,
+) -> tuple[InferencePipeline, dict, dict, pd.DataFrame | None]:
     # ------------------------------------------------------------------
     # Instantiate all components (DI — nothing is hard-wired inside the pipeline)
     # ------------------------------------------------------------------
@@ -62,7 +69,9 @@ def train(cfg: PipelineConfig, classifier: str = "twostage", lgbm_trees: int = 5
     encoder    = BetaVAE(config=cfg.vae)
     reducer    = UMAPReducer(config=cfg.umap)
     clusterer  = HDBSCANClusterer(config=cfg.hdbscan)
-    if classifier == "twostage":
+    if classifier == "ensemble":
+        clf = EnsembleTwoStageClassifier(n_estimators=lgbm_trees)
+    elif classifier == "twostage":
         clf = TwoStageClassifier(n_estimators=lgbm_trees)
     elif classifier == "lgbm":
         clf = LGBMChurnClassifier(n_estimators=lgbm_trees)
@@ -131,12 +140,35 @@ def train(cfg: PipelineConfig, classifier: str = "twostage", lgbm_trees: int = 5
     )
 
     # ------------------------------------------------------------------
+    # Optional: Optuna hyperparameter search on pre-computed feature matrix
+    # ------------------------------------------------------------------
+    if tune and isinstance(clf, TwoStageClassifier):
+        X_tr, _   = inference.compute_features(train_data)
+        y_tr      = train_data["users"].set_index("user_id")["churn_status"].reindex(
+                        train_data["users"]["user_id"]
+                    ).values
+        X_val_opt, uid_val_opt = inference.compute_features(val_data)
+        y_val_opt = val_data["users"].set_index("user_id")["churn_status"].reindex(
+                        uid_val_opt
+                    ).values
+        best_params = tune_classifier(X_tr, y_tr, X_val_opt, y_val_opt, n_trials=tune_trials)
+        # Re-fit final classifier with best params
+        best_params["n_estimators"] = lgbm_trees
+        clf = TwoStageClassifier(**best_params)
+        clf.fit(X_tr, y_tr)
+        # Update the classifier in the inference pipeline
+        inference._classifier = clf
+        # Re-save
+        clf.save(Path(summary["artifacts_dir"]) / "twostage")
+        print("Re-fitted classifier with best Optuna params and saved.")
+
+    # ------------------------------------------------------------------
     # Threshold calibration for TwoStageClassifier
     # Run predict_batch once on val_data, then calibrate thresholds,
     # and return pre-computed preds so evaluate_split avoids a second pass.
     # ------------------------------------------------------------------
     val_preds: pd.DataFrame | None = None
-    if isinstance(clf, TwoStageClassifier):
+    if isinstance(clf, (TwoStageClassifier, EnsembleTwoStageClassifier)):
         print("Calibrating decision thresholds on validation set...")
         t_cal = time.time()
         val_preds = inference.predict_batch(val_data)
@@ -254,19 +286,76 @@ def _run_evaluation(
         print(cluster_summary.to_string())
 
 
+def tune_classifier(
+    X_tr: np.ndarray,
+    y_tr: np.ndarray,
+    X_val: np.ndarray,
+    y_val: np.ndarray,
+    n_trials: int = 30,
+) -> dict:
+    """
+    Run Optuna hyperparameter search over TwoStageClassifier params.
+
+    Features are pre-computed so each trial only fits LGBM — fast (~60 s/trial).
+    Returns the best hyperparameter dict found.
+    """
+    import optuna
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+
+    def objective(trial: optuna.Trial) -> float:
+        params = dict(
+            n_estimators     = 1000,   # early stopping manages actual count
+            learning_rate    = trial.suggest_float("learning_rate",    0.01, 0.15, log=True),
+            num_leaves       = trial.suggest_int("num_leaves",         31, 255),
+            min_child_samples= trial.suggest_int("min_child_samples",  5,  60),
+            subsample        = trial.suggest_float("subsample",        0.5, 1.0),
+            colsample_bytree = trial.suggest_float("colsample_bytree", 0.5, 1.0),
+            early_stopping_rounds = 50,
+        )
+        clf = TwoStageClassifier(**params)
+        clf.fit(X_tr, y_tr)
+        proba = clf.predict_proba(X_val)
+        clf.calibrate(proba, y_val)
+        labels = clf.predict_labels(proba)
+        return float(f1_score(y_val, labels, average="macro"))
+
+    study = optuna.create_study(
+        direction="maximize",
+        sampler=optuna.samplers.TPESampler(seed=42),
+        pruner=optuna.pruners.MedianPruner(n_startup_trials=5),
+    )
+    print(f"\nRunning Optuna: {n_trials} trials (classifier only, features pre-computed)...")
+    study.optimize(objective, n_trials=n_trials, show_progress_bar=True)
+
+    best = study.best_params
+    print(f"\nBest trial:  Macro F1={study.best_value:.4f}")
+    print(f"Best params: {best}")
+    return best
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--fast", action="store_true",
                         help="Reduced epochs for quick smoke-testing")
-    parser.add_argument("--classifier", choices=["twostage", "lgbm", "mlp"], default="twostage",
+    parser.add_argument("--classifier", choices=["ensemble", "twostage", "lgbm", "mlp"], default="twostage",
                         help="Classifier backend (default: twostage)")
+    parser.add_argument("--tune", action="store_true",
+                        help="Run Optuna hyperparameter search before final training")
+    parser.add_argument("--tune-trials", type=int, default=30,
+                        help="Number of Optuna trials (default: 30)")
     args = parser.parse_args()
 
     cfg = build_config(fast=args.fast)
 
     lgbm_trees = 100 if args.fast else 1000
     t0 = time.time()
-    inference, summary, val_data, val_preds = train(cfg, classifier=args.classifier, lgbm_trees=lgbm_trees)
+    inference, summary, val_data, val_preds = train(
+        cfg,
+        classifier=args.classifier,
+        lgbm_trees=lgbm_trees,
+        tune=args.tune,
+        tune_trials=args.tune_trials,
+    )
 
     # Evaluate on labelled validation split (val_preds already computed during calibration)
     val_labels = val_data["users"].set_index("user_id")["churn_status"]

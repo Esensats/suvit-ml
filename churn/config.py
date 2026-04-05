@@ -32,8 +32,8 @@ class UMAPConfig:
 
 @dataclass
 class HDBSCANConfig:
-    min_cluster_size: int = 150
-    min_samples: int = 20
+    min_cluster_size: int = 400
+    min_samples: int = 30
     metric: str = "euclidean"
     cluster_selection_method: str = "eom"   # excess of mass; more stable than leaf
 

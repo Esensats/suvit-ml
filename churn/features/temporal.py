@@ -113,6 +113,30 @@ class TemporalFeatureExtractor:
             on="user_id", how="left",
         )
 
+        # Generation-type diversity
+        type_stats = g.groupby("user_id").agg(
+            gen_n_distinct_types=("generation_type", "nunique"),
+            _total=("generation_id", "count"),
+        ).reset_index()
+        # Fraction of video and image generations (hard-coded known types)
+        for gtype in ("video", "image"):
+            mask = g["generation_type"] == gtype
+            counts = (
+                g[mask].groupby("user_id").size()
+                .rename(f"_cnt_{gtype}")
+                .reset_index()
+            )
+            type_stats = type_stats.merge(counts, on="user_id", how="left")
+            type_stats[f"_cnt_{gtype}"] = type_stats[f"_cnt_{gtype}"].fillna(0)
+            type_stats[f"gen_pct_{gtype}"] = (
+                type_stats[f"_cnt_{gtype}"] / type_stats["_total"].clip(lower=1)
+            )
+        keep_type = ["user_id", "gen_n_distinct_types", "gen_pct_video", "gen_pct_image"]
+        feat = feat.merge(
+            type_stats[[c for c in keep_type if c in type_stats.columns]],
+            on="user_id", how="left",
+        )
+
         # Credit-usage slope: OLS coefficient of credits ~ day (vectorised, no apply())
         # slope = (n·Σxy - Σx·Σy) / (n·Σx² - (Σx)²)
         # Positive slope → user spending more credits over time (engaged).
