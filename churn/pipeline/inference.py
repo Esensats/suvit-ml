@@ -282,10 +282,14 @@ class InferencePipeline:
         clusterer  = HDBSCANClusterer.load(arts / "hdbscan.joblib")
         scaler     = _joblib.load(arts / "scaler.joblib") if (arts / "scaler.joblib").exists() else None
 
-        # Try LGBM first, fall back to MLP
-        lgbm_path = arts / "lgbm"
-        mlp_path  = arts / "mlp"
-        if lgbm_path.exists():
+        # Detect classifier type from saved directory
+        twostage_path = arts / "twostage"
+        lgbm_path     = arts / "lgbm"
+        mlp_path      = arts / "mlp"
+        if twostage_path.exists():
+            from churn.classification.twostage import TwoStageClassifier
+            classifier = TwoStageClassifier.load(twostage_path)
+        elif lgbm_path.exists():
             from churn.classification.lgbm import LGBMChurnClassifier
             classifier = LGBMChurnClassifier.load(lgbm_path)
         else:

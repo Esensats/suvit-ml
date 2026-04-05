@@ -2,7 +2,7 @@
 Static (non-temporal) feature extractor.
 
 Covers: subscription plan, country, quiz/onboarding answers, purchase aggregates,
-and static payment-method signals from transaction attempts.
+static payment-method signals, failure timing, subscription age, and activity flags.
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ class StaticFeatureExtractor:
     def __init__(self) -> None:
         self._country_freq: dict[str, float] = {}
         self._label_encoders: dict[str, LabelEncoder] = {}
+        self._sub_min_date: pd.Timestamp | None = None
 
     # ------------------------------------------------------------------
     # FeatureExtractor protocol
@@ -53,6 +54,13 @@ class StaticFeatureExtractor:
                 le.fit(quiz[col].fillna("unknown"))
                 self._label_encoders[col] = le
 
+        # Subscription age anchor — earliest subscriber in training set
+        if "subscription_start_date" in props.columns:
+            self._sub_min_date = (
+                pd.to_datetime(props["subscription_start_date"], utc=True, errors="coerce")
+                .min()
+            )
+
         return self
 
     def transform(self, data: RawData) -> pd.DataFrame:
@@ -61,12 +69,17 @@ class StaticFeatureExtractor:
         quiz   = data["quiz"]
         purch  = data["purchases"]
         txat   = data["transactions"]
+        gen    = data.get("generations", pd.DataFrame())
 
         feat = users.copy()
         feat = feat.merge(self._properties_features(props), on="user_id", how="left")
-        feat = feat.merge(self._quiz_features(quiz),       on="user_id", how="left")
-        feat = feat.merge(self._purchase_features(purch),  on="user_id", how="left")
-        feat = feat.merge(self._payment_features(txat),    on="user_id", how="left")
+        feat = feat.merge(self._quiz_features(quiz),        on="user_id", how="left")
+        feat = feat.merge(self._purchase_features(purch),   on="user_id", how="left")
+        feat = feat.merge(self._payment_features(txat),     on="user_id", how="left")
+
+        # Zero-generation-activity flag: users never seen in the generations table
+        gen_uids = set(gen["user_id"].unique()) if not gen.empty else set()
+        feat["has_zero_gen_activity"] = (~feat["user_id"].isin(gen_uids)).astype(int)
 
         return feat.fillna(0)
 
@@ -75,10 +88,18 @@ class StaticFeatureExtractor:
     # ------------------------------------------------------------------
 
     def _properties_features(self, props: pd.DataFrame) -> pd.DataFrame:
-        # plan_level and country_freq are exactly uniform in the training data
-        # (every plan/country has 50/25/25 distribution) — they carry zero signal
-        # and are dropped to avoid the model fitting noise.
         df = props[["user_id"]].copy()
+        df["sub_age_days"] = 0
+        if (
+            self._sub_min_date is not None
+            and "subscription_start_date" in props.columns
+        ):
+            dates = pd.to_datetime(
+                props["subscription_start_date"], utc=True, errors="coerce"
+            )
+            df["sub_age_days"] = (
+                (dates - self._sub_min_date).dt.days.fillna(0).clip(lower=0).astype(int)
+            )
         return df
 
     def _quiz_features(self, quiz: pd.DataFrame) -> pd.DataFrame:
@@ -115,17 +136,6 @@ class StaticFeatureExtractor:
         ).reset_index()
         return agg
 
-    def save(self, path: str | Path) -> None:
-        joblib.dump({"country_freq": self._country_freq, "label_encoders": self._label_encoders}, path)
-
-    @classmethod
-    def load(cls, path: str | Path) -> StaticFeatureExtractor:
-        obj  = cls.__new__(cls)
-        data = joblib.load(path)
-        obj._country_freq   = data["country_freq"]
-        obj._label_encoders = data["label_encoders"]
-        return obj
-
     def _payment_features(self, txat: pd.DataFrame) -> pd.DataFrame:
         agg = txat.groupby("user_id").agg(
             n_tx_attempts=("transaction_id", "count"),
@@ -141,7 +151,8 @@ class StaticFeatureExtractor:
         agg["failure_rate"] = (
             agg["n_tx_failed"] / agg["n_tx_attempts"].clip(lower=1)
         )
-        # Country mismatch rate: fraction of attempts where billing ≠ card country
+
+        # Country mismatch rate
         mismatch = (
             txat.assign(
                 mismatch=(txat["billing_address_country"] != txat["card_country"]).astype(int)
@@ -150,4 +161,72 @@ class StaticFeatureExtractor:
             .rename("billing_card_mismatch_rate")
             .reset_index()
         )
-        return agg.merge(mismatch, on="user_id", how="left")
+        agg = agg.merge(mismatch, on="user_id", how="left")
+
+        # ------------------------------------------------------------------
+        # Failure timing: when in the 0-13 day window did failures cluster?
+        # ------------------------------------------------------------------
+        t_all = txat.copy()
+        t_all["_time"] = pd.to_datetime(t_all["transaction_time"], utc=True, errors="coerce")
+        user_first = t_all.groupby("user_id")["_time"].min().rename("_first")
+        t_all = t_all.merge(user_first, on="user_id")
+        t_all["fail_day"] = (
+            (t_all["_time"] - t_all["_first"]).dt.days.clip(0, 13).fillna(0).astype(int)
+        )
+
+        t_fail = t_all[t_all["failure_code"].notna()]
+
+        _TIMING_COLS = [
+            "first_failure_day", "last_failure_day", "failure_recency",
+            "failure_day_std", "final_3days_failures",
+        ]
+
+        if not t_fail.empty:
+            timing = t_fail.groupby("user_id").agg(
+                first_failure_day=("fail_day", "min"),
+                last_failure_day=("fail_day", "max"),
+                failure_day_std=("fail_day", "std"),
+            ).reset_index()
+            timing["failure_recency"] = timing["last_failure_day"] / 13.0
+            timing["failure_day_std"] = timing["failure_day_std"].fillna(0.0)
+
+            # Failures concentrated in the final 3 days of the window → renewal boundary
+            final3 = (
+                t_fail[t_fail["fail_day"] >= 11]
+                .groupby("user_id").size()
+                .rename("final_3days_failures")
+                .reset_index()
+            )
+            timing = timing.merge(final3, on="user_id", how="left")
+            timing["final_3days_failures"] = timing["final_3days_failures"].fillna(0)
+
+            agg = agg.merge(timing, on="user_id", how="left")
+        else:
+            for col in _TIMING_COLS:
+                agg[col] = 0
+
+        # Ensure columns always present (users with no failures get NaN→0 via transform fillna)
+        for col in _TIMING_COLS:
+            if col not in agg.columns:
+                agg[col] = 0
+
+        return agg
+
+    def save(self, path: str | Path) -> None:
+        joblib.dump(
+            {
+                "country_freq":   self._country_freq,
+                "label_encoders": self._label_encoders,
+                "sub_min_date":   self._sub_min_date,
+            },
+            path,
+        )
+
+    @classmethod
+    def load(cls, path: str | Path) -> StaticFeatureExtractor:
+        obj  = cls.__new__(cls)
+        data = joblib.load(path)
+        obj._country_freq    = data["country_freq"]
+        obj._label_encoders  = data["label_encoders"]
+        obj._sub_min_date    = data.get("sub_min_date")
+        return obj

@@ -32,6 +32,25 @@ def _relative_day(df: pd.DataFrame, time_col: str, user_col: str = "user_id") ->
     return df
 
 
+def _week_sums(
+    daily: pd.DataFrame,
+    user_col: str,
+    day_col: str,
+    cols: list[str],
+) -> pd.DataFrame:
+    """
+    Compute week1 (days 0-6) and week2 (days 7-13) sums for multiple columns.
+    Returns a DataFrame indexed by user_col with columns {col}_week1, {col}_week2.
+    """
+    mask_w1 = daily[day_col] < 7
+    mask_w2 = daily[day_col] >= 7
+    w1 = (daily[mask_w1].groupby(user_col)[cols].sum()
+          .rename(columns={c: f"{c}_week1" for c in cols}))
+    w2 = (daily[mask_w2].groupby(user_col)[cols].sum()
+          .rename(columns={c: f"{c}_week2" for c in cols}))
+    return w1.join(w2, how="outer").reset_index()
+
+
 class TemporalFeatureExtractor:
     """
     Builds hand-crafted temporal scalars (trend, gaps, week1/week2 ratios, etc.)
@@ -47,9 +66,9 @@ class TemporalFeatureExtractor:
     def transform(self, data: RawData) -> pd.DataFrame:
         users = data["users"][["user_id"]].copy()
         feat = users.copy()
-        feat = feat.merge(self._gen_temporal(data["generations"]),    on="user_id", how="left")
-        feat = feat.merge(self._tx_temporal(data["transactions"]),    on="user_id", how="left")
-        feat = feat.merge(self._purch_temporal(data["purchases"]),    on="user_id", how="left")
+        feat = feat.merge(self._gen_temporal(data["generations"]),  on="user_id", how="left")
+        feat = feat.merge(self._tx_temporal(data["transactions"]),  on="user_id", how="left")
+        feat = feat.merge(self._purch_temporal(data["purchases"]),  on="user_id", how="left")
         return feat.fillna(0)
 
     # ------------------------------------------------------------------
@@ -72,7 +91,29 @@ class TemporalFeatureExtractor:
             gen_credits=("credit_cost", "sum"),
         ).reset_index()
 
-        return self._week_features(daily, "user_id", _DAY_COL, "gen_count", prefix="gen")
+        feat = _week_features(daily, "user_id", _DAY_COL, "gen_count", prefix="gen")
+
+        # Weekly breakdowns for failure and credit sub-streams
+        extra_w = _week_sums(daily, "user_id", _DAY_COL,
+                             ["gen_failed", "gen_completed", "gen_credits"])
+        feat = feat.merge(extra_w, on="user_id", how="left")
+
+        # Aggregate rate features (whole-window)
+        totals = daily.groupby("user_id").agg(
+            _n=("gen_count", "sum"),
+            _comp=("gen_completed", "sum"),
+            _fail=("gen_failed", "sum"),
+            _cred=("gen_credits", "sum"),
+        ).reset_index()
+        totals["gen_completion_rate"] = totals["_comp"] / totals["_n"].clip(lower=1)
+        totals["gen_fail_rate"]       = totals["_fail"] / totals["_n"].clip(lower=1)
+        totals["gen_avg_credits"]     = totals["_cred"] / totals["_n"].clip(lower=1)
+        feat = feat.merge(
+            totals[["user_id", "gen_completion_rate", "gen_fail_rate", "gen_avg_credits"]],
+            on="user_id", how="left",
+        )
+
+        return feat
 
     # ------------------------------------------------------------------
     # Transaction attempts
@@ -83,9 +124,9 @@ class TemporalFeatureExtractor:
             return pd.DataFrame(columns=["user_id"])
 
         t = _relative_day(txat, "transaction_time")
-        t["is_failed"]  = t["failure_code"].notna().astype(int)
+        t["is_failed"]   = t["failure_code"].notna().astype(int)
         t["is_mismatch"] = (t["billing_address_country"] != t["card_country"]).astype(int)
-        t["amount"]     = pd.to_numeric(t.get("amount_in_usd", 0), errors="coerce").fillna(0)
+        t["amount"]      = pd.to_numeric(t.get("amount_in_usd", 0), errors="coerce").fillna(0)
 
         daily = t.groupby(["user_id", _DAY_COL]).agg(
             tx_attempts=("transaction_id", "count"),
@@ -94,9 +135,24 @@ class TemporalFeatureExtractor:
             tx_mismatch=("is_mismatch", "sum"),
         ).reset_index()
 
-        feat = self._week_features(daily, "user_id", _DAY_COL, "tx_attempts", prefix="tx")
+        feat = _week_features(daily, "user_id", _DAY_COL, "tx_attempts", prefix="tx")
 
-        # Country/card switching velocity: distinct countries per unit time
+        # Weekly breakdowns for failure and spend sub-streams
+        extra_w = _week_sums(daily, "user_id", _DAY_COL, ["tx_failed", "tx_amount"])
+        feat = feat.merge(extra_w, on="user_id", how="left")
+
+        # Failure rates per week and spend trend
+        feat["tx_fail_rate_week1"] = (
+            feat["tx_failed_week1"] / (feat["tx_week1"] + 1e-6)
+        )
+        feat["tx_fail_rate_week2"] = (
+            feat["tx_failed_week2"] / (feat["tx_week2"] + 1e-6)
+        )
+        feat["tx_amount_ratio"] = (
+            feat["tx_amount_week2"] / (feat["tx_amount_week1"] + 1e-6)
+        )
+
+        # Country/card switching velocity
         region_feat = t.groupby("user_id").agg(
             tx_distinct_card_countries=("card_country", "nunique"),
             tx_distinct_billing_countries=("billing_address_country", "nunique"),
@@ -114,68 +170,85 @@ class TemporalFeatureExtractor:
             return pd.DataFrame(columns=["user_id"])
 
         p = _relative_day(purch, "purchase_time")
-        p["amount"] = pd.to_numeric(p.get("purchase_amount_dollars", 0), errors="coerce").fillna(0)
+        p["amount"] = pd.to_numeric(
+            p.get("purchase_amount_dollars", 0), errors="coerce"
+        ).fillna(0)
 
         daily = p.groupby(["user_id", _DAY_COL]).agg(
             purch_count=("transaction_id", "count"),
             purch_spend=("amount", "sum"),
         ).reset_index()
 
-        return self._week_features(daily, "user_id", _DAY_COL, "purch_count", prefix="purch")
+        feat = _week_features(daily, "user_id", _DAY_COL, "purch_count", prefix="purch")
 
-    # ------------------------------------------------------------------
-    # Shared temporal scalar derivation
-    # ------------------------------------------------------------------
+        # Weekly spend breakdown
+        extra_w = _week_sums(daily, "user_id", _DAY_COL, ["purch_spend"])
+        feat = feat.merge(extra_w, on="user_id", how="left")
+        feat["purch_spend_ratio"] = (
+            feat["purch_spend_week2"] / (feat["purch_spend_week1"] + 1e-6)
+        )
 
-    @staticmethod
-    def _week_features(
-        daily: pd.DataFrame,
-        user_col: str,
-        day_col: str,
-        value_col: str,
-        prefix: str,
-    ) -> pd.DataFrame:
-        """
-        From a per-(user, day) table, derive:
-          - week1_sum, week2_sum, week1_week2_ratio (activity trend)
-          - first_active_day, last_active_day, days_active
-          - peak_day (day of maximum activity)
-          - mean_daily_gap (regularity)
-        """
-        out = []
-        for user_id, grp in daily.groupby(user_col):
-            grp = grp.sort_values(day_col)
-            days   = grp[day_col].values
-            values = grp[value_col].values
+        return feat
 
-            week1 = float(values[days < 7].sum())
-            week2 = float(values[days >= 7].sum())
-            ratio = week2 / (week1 + 1e-6)
 
-            active_days = len(days)
-            first_day   = int(days.min()) if len(days) else 0
-            last_day    = int(days.max()) if len(days) else 0
-            peak_day    = int(days[values.argmax()]) if len(days) else 0
+# ------------------------------------------------------------------
+# Shared vectorised week-feature derivation (module-level function)
+# ------------------------------------------------------------------
 
-            if active_days > 1:
-                gaps = np.diff(np.sort(days))
-                mean_gap = float(gaps.mean())
-            else:
-                mean_gap = 0.0
+def _week_features(
+    daily: pd.DataFrame,
+    user_col: str,
+    day_col: str,
+    value_col: str,
+    prefix: str,
+) -> pd.DataFrame:
+    """
+    Vectorised computation of week1/week2 sums + activity scalars.
 
-            out.append({
-                user_col:                        user_id,
-                f"{prefix}_week1":               week1,
-                f"{prefix}_week2":               week2,
-                f"{prefix}_week1_week2_ratio":   ratio,
-                f"{prefix}_days_active":         active_days,
-                f"{prefix}_first_active_day":    first_day,
-                f"{prefix}_last_active_day":     last_day,
-                f"{prefix}_peak_day":            peak_day,
-                f"{prefix}_mean_daily_gap":      mean_gap,
-            })
+    From a per-(user, day) table derives:
+      - week1_sum, week2_sum, week1_week2_ratio
+      - days_active, first_active_day, last_active_day, peak_day
+      - mean_daily_gap  (= (last-first)/(days-1), exact for uniform gaps)
+    """
+    if daily.empty:
+        return pd.DataFrame(columns=[user_col])
 
-        return pd.DataFrame(out) if out else pd.DataFrame(columns=[user_col])
+    mask_w1 = daily[day_col] < 7
+    mask_w2 = daily[day_col] >= 7
+
+    w1 = (daily[mask_w1].groupby(user_col)[value_col].sum()
+          .rename(f"{prefix}_week1"))
+    w2 = (daily[mask_w2].groupby(user_col)[value_col].sum()
+          .rename(f"{prefix}_week2"))
+
+    core = daily.groupby(user_col).agg(
+        **{
+            f"{prefix}_days_active":      (day_col, "count"),
+            f"{prefix}_first_active_day": (day_col, "min"),
+            f"{prefix}_last_active_day":  (day_col, "max"),
+        }
+    )
+
+    # Peak day: day with highest value per user (first occurrence for ties)
+    peak_locs = daily.groupby(user_col)[value_col].idxmax()
+    peak = (
+        daily.loc[peak_locs, [user_col, day_col]]
+        .set_index(user_col)[day_col]
+        .rename(f"{prefix}_peak_day")
+    )
+
+    feat = pd.concat([w1, w2, core, peak], axis=1).reset_index()
+    feat[f"{prefix}_week1"] = feat[f"{prefix}_week1"].fillna(0)
+    feat[f"{prefix}_week2"] = feat[f"{prefix}_week2"].fillna(0)
+    feat[f"{prefix}_week1_week2_ratio"] = (
+        feat[f"{prefix}_week2"] / (feat[f"{prefix}_week1"] + 1e-6)
+    )
+
+    span = (feat[f"{prefix}_last_active_day"] - feat[f"{prefix}_first_active_day"])
+    n    = feat[f"{prefix}_days_active"]
+    feat[f"{prefix}_mean_daily_gap"] = np.where(n > 1, span / (n - 1), 0.0)
+
+    return feat
 
 
 class TemporalMatrixBuilder:
@@ -192,8 +265,8 @@ class TemporalMatrixBuilder:
 
     N_DAYS = 14
 
-    GEN_COLS  = ["gen_count", "gen_completed", "gen_failed", "gen_credits", "gen_types"]
-    TX_COLS   = ["tx_attempts", "tx_failed", "tx_amount", "tx_mismatch", "tx_prepaid"]
+    GEN_COLS   = ["gen_count", "gen_completed", "gen_failed", "gen_credits", "gen_types"]
+    TX_COLS    = ["tx_attempts", "tx_failed", "tx_amount", "tx_mismatch", "tx_prepaid"]
     PURCH_COLS = ["purch_count", "purch_spend"]
 
     def fit(self, data: RawData) -> TemporalMatrixBuilder:

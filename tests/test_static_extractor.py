@@ -162,3 +162,127 @@ class TestPaymentFeatures:
         ext.fit(data)
         result = ext.transform(data)
         assert not result.isnull().any().any(), "transform() should fillna(0) everything"
+
+
+class TestSubscriptionAge:
+
+    def test_earliest_subscriber_has_zero_age(self):
+        data = make_raw_data(["u1", "u2"])
+        # u1 subscribed on day 1, u2 on day 31 — u1 should get sub_age_days=0
+        data["properties"] = pd.DataFrame([
+            {"user_id": "u1", "subscription_plan": "Higgsfield Pro", "country_code": "US",
+             "subscription_start_date": "1067-01-01"},
+            {"user_id": "u2", "subscription_plan": "Higgsfield Pro", "country_code": "US",
+             "subscription_start_date": "1067-01-31"},
+        ])
+        ext = StaticFeatureExtractor()
+        ext.fit(data)
+        result = ext.transform(data).set_index("user_id")
+        assert result.loc["u1", "sub_age_days"] == 0
+        assert result.loc["u2", "sub_age_days"] == 30
+
+    def test_sub_age_days_is_non_negative(self):
+        data = make_raw_data(["u1"])
+        ext = StaticFeatureExtractor()
+        ext.fit(data)
+        result = ext.transform(data)
+        assert (result["sub_age_days"] >= 0).all()
+
+    def test_no_subscription_date_gives_zero(self):
+        """When subscription_start_date column is absent, sub_age_days defaults to 0."""
+        data = make_raw_data(["u1"])
+        data["properties"] = data["properties"].drop(columns=["subscription_start_date"])
+        ext = StaticFeatureExtractor()
+        ext.fit(data)
+        result = ext.transform(data)
+        assert result["sub_age_days"].iloc[0] == 0
+
+
+class TestFailureTimingFeatures:
+
+    def test_first_last_failure_day(self):
+        """Failures on days 2 and 10 → first=2, last=10."""
+        txat = pd.DataFrame([
+            {"user_id": "u1", "transaction_id": "t0", "transaction_time": "1067-01-01",
+             "failure_code": None,            "card_country": "US", "billing_address_country": "US",
+             "card_brand": "Visa", "is_prepaid": False, "is_virtual": False, "is_business": False, "amount_in_usd": 9.0},
+            {"user_id": "u1", "transaction_id": "t1", "transaction_time": "1067-01-03",  # day 2
+             "failure_code": "card_declined", "card_country": "US", "billing_address_country": "US",
+             "card_brand": "Visa", "is_prepaid": False, "is_virtual": False, "is_business": False, "amount_in_usd": 0.0},
+            {"user_id": "u1", "transaction_id": "t2", "transaction_time": "1067-01-11",  # day 10
+             "failure_code": "card_declined", "card_country": "US", "billing_address_country": "US",
+             "card_brand": "Visa", "is_prepaid": False, "is_virtual": False, "is_business": False, "amount_in_usd": 0.0},
+        ])
+        data = make_raw_data(["u1"])
+        data["transactions"] = txat
+        ext = StaticFeatureExtractor()
+        ext.fit(data)
+        result = ext.transform(data)
+        assert result["first_failure_day"].iloc[0] == 2
+        assert result["last_failure_day"].iloc[0] == 10
+
+    def test_final_3days_failures_count(self):
+        """2 failures on days 12 and 13 → final_3days_failures=2."""
+        txat = pd.DataFrame([
+            {"user_id": "u1", "transaction_id": "t1", "transaction_time": "1067-01-01",
+             "failure_code": None,            "card_country": "US", "billing_address_country": "US",
+             "card_brand": "Visa", "is_prepaid": False, "is_virtual": False, "is_business": False, "amount_in_usd": 9.0},
+            {"user_id": "u1", "transaction_id": "t2", "transaction_time": "1067-01-13",  # day 12
+             "failure_code": "card_declined", "card_country": "US", "billing_address_country": "US",
+             "card_brand": "Visa", "is_prepaid": False, "is_virtual": False, "is_business": False, "amount_in_usd": 0.0},
+            {"user_id": "u1", "transaction_id": "t3", "transaction_time": "1067-01-14",  # day 13
+             "failure_code": "card_declined", "card_country": "US", "billing_address_country": "US",
+             "card_brand": "Visa", "is_prepaid": False, "is_virtual": False, "is_business": False, "amount_in_usd": 0.0},
+        ])
+        data = make_raw_data(["u1"])
+        data["transactions"] = txat
+        ext = StaticFeatureExtractor()
+        ext.fit(data)
+        result = ext.transform(data)
+        assert result["final_3days_failures"].iloc[0] == 2
+
+    def test_no_failures_timing_zero_filled(self):
+        """User with no failures → all timing features should be 0."""
+        data = make_raw_data(["u1"])  # default txat has no failures
+        ext = StaticFeatureExtractor()
+        ext.fit(data)
+        result = ext.transform(data)
+        for col in ["first_failure_day", "last_failure_day", "failure_recency", "final_3days_failures"]:
+            assert result[col].iloc[0] == 0, f"Expected {col}=0 for user with no failures"
+
+    def test_failure_recency_is_normalized(self):
+        """Failure on last day (13) → failure_recency=1.0."""
+        txat = pd.DataFrame([
+            {"user_id": "u1", "transaction_id": "t0", "transaction_time": "1067-01-01",
+             "failure_code": None, "card_country": "US", "billing_address_country": "US",
+             "card_brand": "Visa", "is_prepaid": False, "is_virtual": False, "is_business": False, "amount_in_usd": 9.0},
+            {"user_id": "u1", "transaction_id": "t1", "transaction_time": "1067-01-14",  # day 13
+             "failure_code": "card_declined", "card_country": "US", "billing_address_country": "US",
+             "card_brand": "Visa", "is_prepaid": False, "is_virtual": False, "is_business": False, "amount_in_usd": 0.0},
+        ])
+        data = make_raw_data(["u1"])
+        data["transactions"] = txat
+        ext = StaticFeatureExtractor()
+        ext.fit(data)
+        result = ext.transform(data)
+        assert abs(result["failure_recency"].iloc[0] - 1.0) < 1e-6
+
+
+class TestZeroGenActivity:
+
+    def test_user_with_no_generations_flagged(self):
+        data = make_raw_data(["u1", "u2"])
+        # Remove u2 from generations
+        data["generations"] = data["generations"][data["generations"]["user_id"] != "u2"]
+        ext = StaticFeatureExtractor()
+        ext.fit(data)
+        result = ext.transform(data).set_index("user_id")
+        assert result.loc["u1", "has_zero_gen_activity"] == 0
+        assert result.loc["u2", "has_zero_gen_activity"] == 1
+
+    def test_all_users_with_generations_zero(self):
+        data = make_raw_data(["u1", "u2", "u3"])
+        ext = StaticFeatureExtractor()
+        ext.fit(data)
+        result = ext.transform(data)
+        assert (result["has_zero_gen_activity"] == 0).all()

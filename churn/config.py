@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 
 @dataclass
 class VAEConfig:
-    latent_dim: int = 16
+    latent_dim: int = 32
     hidden_dims: list[int] = field(default_factory=lambda: [128, 64])
     beta: float = 0.5           # KL weight; <1 prevents posterior collapse on short sequences
     lr: float = 1e-3

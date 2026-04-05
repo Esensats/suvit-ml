@@ -157,6 +157,38 @@ class TestTemporalMatrixBuilder:
 # TemporalFeatureExtractor
 # ---------------------------------------------------------------------------
 
+class TestVectorizedWeekFeatures:
+    """Verify the vectorized _week_features produces the same values as the original loop."""
+
+    def test_week1_sum_correct(self):
+        daily = pd.DataFrame([
+            {"user_id": "u1", "rel_day": 0, "val": 3},
+            {"user_id": "u1", "rel_day": 6, "val": 2},  # still week1 (day 6 < 7)
+            {"user_id": "u1", "rel_day": 7, "val": 5},  # week2
+        ])
+        from churn.features.temporal import _week_features
+        feat = _week_features(daily, "user_id", "rel_day", "val", prefix="x")
+        assert feat.set_index("user_id").loc["u1", "x_week1"] == 5.0
+        assert feat.set_index("user_id").loc["u1", "x_week2"] == 5.0
+
+    def test_mean_daily_gap_exact(self):
+        """Active on days 0, 4, 8 → gaps are [4, 4] → mean_gap = (8-0)/(3-1) = 4."""
+        daily = pd.DataFrame([
+            {"user_id": "u1", "rel_day": 0, "val": 1},
+            {"user_id": "u1", "rel_day": 4, "val": 1},
+            {"user_id": "u1", "rel_day": 8, "val": 1},
+        ])
+        from churn.features.temporal import _week_features
+        feat = _week_features(daily, "user_id", "rel_day", "val", prefix="x")
+        assert feat.set_index("user_id").loc["u1", "x_mean_daily_gap"] == 4.0
+
+    def test_single_day_mean_gap_is_zero(self):
+        daily = pd.DataFrame([{"user_id": "u1", "rel_day": 5, "val": 10}])
+        from churn.features.temporal import _week_features
+        feat = _week_features(daily, "user_id", "rel_day", "val", prefix="x")
+        assert feat.set_index("user_id").loc["u1", "x_mean_daily_gap"] == 0.0
+
+
 class TestTemporalFeatureExtractor:
 
     def test_week1_week2_ratio_increasing_user(self):
@@ -194,3 +226,44 @@ class TestTemporalFeatureExtractor:
         result = ext.transform(data)
         assert len(result) == 3
         assert set(result["user_id"]) == set(user_ids)
+
+    def test_gen_fail_rate(self):
+        """2 gens, 1 failed → gen_fail_rate=0.5, gen_completion_rate=0.5."""
+        data = make_raw_data(["u1"])
+        data["generations"] = pd.DataFrame([
+            {"user_id": "u1", "generation_id": "g1", "created_at": "1067-01-01",
+             "status": "completed", "credit_cost": 10, "generation_type": "video"},
+            {"user_id": "u1", "generation_id": "g2", "created_at": "1067-01-01",
+             "status": "failed",    "credit_cost":  0, "generation_type": "image"},
+        ])
+        ext = TemporalFeatureExtractor()
+        result = ext.transform(data)
+        row = result[result["user_id"] == "u1"].iloc[0]
+        assert abs(row["gen_fail_rate"]       - 0.5) < 1e-6
+        assert abs(row["gen_completion_rate"] - 0.5) < 1e-6
+
+    def test_gen_failed_week1_week2(self):
+        """Failure on day 2 (week1) and day 8 (week2) → gen_failed_week1=1, gen_failed_week2=1."""
+        data = make_raw_data(["u1"])
+        data["generations"] = pd.DataFrame([
+            {"user_id": "u1", "generation_id": "g1", "created_at": "1067-01-01",
+             "status": "failed", "credit_cost": 0, "generation_type": "video"},
+            {"user_id": "u1", "generation_id": "g2", "created_at": "1067-01-03",  # day 2
+             "status": "failed", "credit_cost": 0, "generation_type": "video"},
+            {"user_id": "u1", "generation_id": "g3", "created_at": "1067-01-09",  # day 8
+             "status": "failed", "credit_cost": 0, "generation_type": "video"},
+        ])
+        ext = TemporalFeatureExtractor()
+        result = ext.transform(data)
+        row = result[result["user_id"] == "u1"].iloc[0]
+        assert row["gen_failed_week1"] == 2   # day 0 and day 2 both week1
+        assert row["gen_failed_week2"] == 1   # day 8 is week2
+
+    def test_tx_fail_rate_week_features_present(self):
+        """tx_fail_rate_week1 and tx_fail_rate_week2 should be in the output."""
+        data = make_raw_data(["u1"])
+        ext = TemporalFeatureExtractor()
+        result = ext.transform(data)
+        assert "tx_fail_rate_week1" in result.columns
+        assert "tx_fail_rate_week2" in result.columns
+        assert "tx_amount_ratio" in result.columns

@@ -25,6 +25,7 @@ from sklearn.preprocessing import label_binarize
 
 from churn.classification.lgbm import LGBMChurnClassifier
 from churn.classification.mlp import MLPClassifier
+from churn.classification.twostage import TwoStageClassifier
 from churn.clustering.hdbscan import HDBSCANClusterer
 from churn.config import HDBSCANConfig, MLPConfig, PipelineConfig, UMAPConfig, VAEConfig
 from churn.encoding.vae import BetaVAE
@@ -48,7 +49,7 @@ def build_config(fast: bool, use_lgbm: bool = True) -> PipelineConfig:
     return PipelineConfig()
 
 
-def train(cfg: PipelineConfig, use_lgbm: bool = True, lgbm_trees: int = 500) -> tuple[InferencePipeline, dict, dict]:
+def train(cfg: PipelineConfig, classifier: str = "twostage", lgbm_trees: int = 500) -> tuple[InferencePipeline, dict, dict]:
     # ------------------------------------------------------------------
     # Instantiate all components (DI — nothing is hard-wired inside the pipeline)
     # ------------------------------------------------------------------
@@ -60,12 +61,13 @@ def train(cfg: PipelineConfig, use_lgbm: bool = True, lgbm_trees: int = 500) -> 
     encoder    = BetaVAE(config=cfg.vae)
     reducer    = UMAPReducer(config=cfg.umap)
     clusterer  = HDBSCANClusterer(config=cfg.hdbscan)
-    classifier = (
-        LGBMChurnClassifier(n_estimators=lgbm_trees)
-        if use_lgbm else
-        MLPClassifier(config=cfg.mlp)
-    )
-    print(f"Classifier: {'LightGBM' if use_lgbm else 'MLP'}")
+    if classifier == "twostage":
+        clf = TwoStageClassifier(n_estimators=lgbm_trees)
+    elif classifier == "lgbm":
+        clf = LGBMChurnClassifier(n_estimators=lgbm_trees)
+    else:
+        clf = MLPClassifier(config=cfg.mlp)
+    print(f"Classifier: {classifier}")
 
     # ------------------------------------------------------------------
     # 80/20 stratified split for internal validation
@@ -102,7 +104,7 @@ def train(cfg: PipelineConfig, use_lgbm: bool = True, lgbm_trees: int = 500) -> 
         encoder=encoder,
         reducer=reducer,
         clusterer=clusterer,
-        classifier=classifier,
+        classifier=clf,
         config=cfg,
     )
 
@@ -120,7 +122,7 @@ def train(cfg: PipelineConfig, use_lgbm: bool = True, lgbm_trees: int = 500) -> 
         encoder=encoder,
         reducer=reducer,
         clusterer=clusterer,
-        classifier=classifier,
+        classifier=clf,
         flat_mean=summary["flat_mean"],
         flat_std=summary["flat_std"],
         feature_cols=summary["feature_cols"],
@@ -230,16 +232,15 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--fast", action="store_true",
                         help="Reduced epochs for quick smoke-testing")
-    parser.add_argument("--classifier", choices=["lgbm", "mlp"], default="lgbm",
-                        help="Classifier backend (default: lgbm)")
+    parser.add_argument("--classifier", choices=["twostage", "lgbm", "mlp"], default="twostage",
+                        help="Classifier backend (default: twostage)")
     args = parser.parse_args()
 
     cfg = build_config(fast=args.fast)
-    use_lgbm = args.classifier == "lgbm"
 
     lgbm_trees = 100 if args.fast else 500
     t0 = time.time()
-    inference, summary, val_data = train(cfg, use_lgbm=use_lgbm, lgbm_trees=lgbm_trees)
+    inference, summary, val_data = train(cfg, classifier=args.classifier, lgbm_trees=lgbm_trees)
 
     # Evaluate on labelled validation split
     val_labels = val_data["users"].set_index("user_id")["churn_status"]

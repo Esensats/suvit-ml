@@ -18,9 +18,14 @@ def make_users(user_ids: list[str], labels: list[str] | None = None) -> pd.DataF
     return df
 
 
-def make_properties(user_ids: list[str]) -> pd.DataFrame:
+def make_properties(user_ids: list[str], sub_date: str = "1067-01-01") -> pd.DataFrame:
     return pd.DataFrame([
-        {"user_id": uid, "subscription_plan": "Higgsfield Pro", "country_code": "US"}
+        {
+            "user_id": uid,
+            "subscription_plan": "Higgsfield Pro",
+            "country_code": "US",
+            "subscription_start_date": sub_date,
+        }
         for uid in user_ids
     ])
 

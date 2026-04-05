@@ -161,7 +161,13 @@ class TrainingPipeline:
         self._clusterer.save(artifacts / "hdbscan.joblib")
         # Save under a name matching the classifier type so from_artifacts can detect it
         from churn.classification.lgbm import LGBMChurnClassifier
-        clf_dir = "lgbm" if isinstance(self._classifier, LGBMChurnClassifier) else "mlp"
+        from churn.classification.twostage import TwoStageClassifier
+        if isinstance(self._classifier, TwoStageClassifier):
+            clf_dir = "twostage"
+        elif isinstance(self._classifier, LGBMChurnClassifier):
+            clf_dir = "lgbm"
+        else:
+            clf_dir = "mlp"
         self._classifier.save(artifacts / clf_dir)
 
         joblib.dump(scaler, artifacts / "scaler.joblib")
