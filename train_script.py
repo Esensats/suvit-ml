@@ -23,6 +23,7 @@ from sklearn.metrics import (
 )
 from sklearn.preprocessing import label_binarize
 
+from churn.classification.lgbm import LGBMChurnClassifier
 from churn.classification.mlp import MLPClassifier
 from churn.clustering.hdbscan import HDBSCANClusterer
 from churn.config import HDBSCANConfig, MLPConfig, PipelineConfig, UMAPConfig, VAEConfig
@@ -36,7 +37,7 @@ from churn.pipeline.train import TrainingPipeline
 from churn.reduction.umap import UMAPReducer
 
 
-def build_config(fast: bool) -> PipelineConfig:
+def build_config(fast: bool, use_lgbm: bool = True) -> PipelineConfig:
     if fast:
         return PipelineConfig(
             vae=VAEConfig(epochs=5,  latent_dim=16, batch_size=512),
@@ -47,7 +48,7 @@ def build_config(fast: bool) -> PipelineConfig:
     return PipelineConfig()
 
 
-def train(cfg: PipelineConfig) -> tuple[InferencePipeline, dict]:
+def train(cfg: PipelineConfig, use_lgbm: bool = True, lgbm_trees: int = 500) -> tuple[InferencePipeline, dict, dict]:
     # ------------------------------------------------------------------
     # Instantiate all components (DI — nothing is hard-wired inside the pipeline)
     # ------------------------------------------------------------------
@@ -56,10 +57,15 @@ def train(cfg: PipelineConfig) -> tuple[InferencePipeline, dict]:
     feature_extractor  = CompositeFeatureExtractor([static_extractor, temporal_extractor])
 
     matrix_builder = TemporalMatrixBuilder()
-    encoder        = BetaVAE(config=cfg.vae)           # input_dim auto-detected in fit()
-    reducer        = UMAPReducer(config=cfg.umap)
-    clusterer      = HDBSCANClusterer(config=cfg.hdbscan)
-    classifier     = MLPClassifier(config=cfg.mlp)     # input_dim auto-detected in fit()
+    encoder    = BetaVAE(config=cfg.vae)
+    reducer    = UMAPReducer(config=cfg.umap)
+    clusterer  = HDBSCANClusterer(config=cfg.hdbscan)
+    classifier = (
+        LGBMChurnClassifier(n_estimators=lgbm_trees)
+        if use_lgbm else
+        MLPClassifier(config=cfg.mlp)
+    )
+    print(f"Classifier: {'LightGBM' if use_lgbm else 'MLP'}")
 
     # ------------------------------------------------------------------
     # 80/20 stratified split for internal validation
@@ -118,6 +124,7 @@ def train(cfg: PipelineConfig) -> tuple[InferencePipeline, dict]:
         flat_mean=summary["flat_mean"],
         flat_std=summary["flat_std"],
         feature_cols=summary["feature_cols"],
+        scaler=summary["scaler"],
     )
 
     return inference, summary, val_data
@@ -186,7 +193,8 @@ def _run_evaluation(
     y_pred = labelled["predicted_label"].values
     classes = ["not_churned", "vol_churn", "invol_churn"]
 
-    print(classification_report(y_true, y_pred, target_names=classes, digits=3))
+    # labels= forces sklearn to use our order instead of alphabetical sort
+    print(classification_report(y_true, y_pred, labels=classes, target_names=classes, digits=3))
 
     macro_f1 = f1_score(y_true, y_pred, average="macro")
     print(f"Macro F1:  {macro_f1:.4f}")
@@ -221,13 +229,17 @@ def _run_evaluation(
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--fast", action="store_true",
-                        help="Run with reduced epochs for quick smoke-testing")
+                        help="Reduced epochs for quick smoke-testing")
+    parser.add_argument("--classifier", choices=["lgbm", "mlp"], default="lgbm",
+                        help="Classifier backend (default: lgbm)")
     args = parser.parse_args()
 
     cfg = build_config(fast=args.fast)
+    use_lgbm = args.classifier == "lgbm"
 
+    lgbm_trees = 100 if args.fast else 500
     t0 = time.time()
-    inference, summary, val_data = train(cfg)
+    inference, summary, val_data = train(cfg, use_lgbm=use_lgbm, lgbm_trees=lgbm_trees)
 
     # Evaluate on labelled validation split
     val_labels = val_data["users"].set_index("user_id")["churn_status"]

@@ -13,6 +13,8 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import joblib
+from sklearn.preprocessing import StandardScaler
 
 from churn.config import PipelineConfig
 from churn.protocols import (
@@ -118,17 +120,26 @@ class TrainingPipeline:
         # 5. Full feature matrix
         # ------------------------------------------------------------------
         full_df = feat_df.join(embed_df, how="left").fillna(0)
-        X = full_df.select_dtypes(include=np.number).values.astype(np.float32)
-        y = labels.reindex(uid_order).values
+        X_raw = full_df.select_dtypes(include=np.number).values.astype(np.float32)
+        y     = labels.reindex(uid_order).values
 
         # ------------------------------------------------------------------
-        # 6. UMAP
+        # 6. Normalise features
+        # Features span very different scales (total_credits ~1e4, flags 0/1,
+        # VAE embeddings ~N(0,1)).  StandardScaler makes gradient-based models
+        # and distance metrics (UMAP, HDBSCAN) behave correctly.
+        # ------------------------------------------------------------------
+        scaler = StandardScaler()
+        X = scaler.fit_transform(X_raw).astype(np.float32)
+
+        # ------------------------------------------------------------------
+        # 7. UMAP
         # ------------------------------------------------------------------
         print("Fitting UMAP reducer...")
         reduced = self._reducer.fit(X).transform(X)
 
         # ------------------------------------------------------------------
-        # 7. HDBSCAN — pass feature_df with labels for profiling
+        # 8. HDBSCAN — pass feature_df with labels for profiling
         # ------------------------------------------------------------------
         print("Fitting HDBSCAN clusterer...")
         profile_df = full_df.copy()
@@ -136,9 +147,9 @@ class TrainingPipeline:
         self._clusterer.fit(reduced, feature_df=profile_df)
 
         # ------------------------------------------------------------------
-        # 8. MLP classifier
+        # 9. Classifier
         # ------------------------------------------------------------------
-        print("Fitting MLP classifier...")
+        print("Fitting classifier...")
         self._classifier.fit(X, y)
 
         # ------------------------------------------------------------------
@@ -148,7 +159,12 @@ class TrainingPipeline:
         self._encoder.save(artifacts / "vae")
         self._reducer.save(artifacts / "umap.joblib")
         self._clusterer.save(artifacts / "hdbscan.joblib")
-        self._classifier.save(artifacts / "mlp")
+        # Save under a name matching the classifier type so from_artifacts can detect it
+        from churn.classification.lgbm import LGBMChurnClassifier
+        clf_dir = "lgbm" if isinstance(self._classifier, LGBMChurnClassifier) else "mlp"
+        self._classifier.save(artifacts / clf_dir)
+
+        joblib.dump(scaler, artifacts / "scaler.joblib")
 
         # Save feature extractor if it supports serialisation
         if hasattr(self._features, "save"):
@@ -185,4 +201,5 @@ class TrainingPipeline:
             "flat_mean":     flat_mean,
             "flat_std":      flat_std,
             "feature_cols":  feature_cols,
+            "scaler":        scaler,
         }

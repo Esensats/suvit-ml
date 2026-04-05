@@ -72,7 +72,12 @@ class MLPClassifier:
         ).to(self._device)
 
         optimiser = torch.optim.AdamW(self._model.parameters(), lr=self._cfg.lr)
-        criterion = nn.CrossEntropyLoss()
+        # Inverse-frequency class weights so the loss doesn't over-optimise
+        # for the majority class (not_churned = 50% of training data).
+        counts = np.bincount(y_idx, minlength=self.N_CLASSES).astype(float)
+        counts = np.where(counts == 0, 1.0, counts)   # avoid div-by-zero for absent classes
+        weights = torch.tensor(counts.sum() / (self.N_CLASSES * counts), dtype=torch.float32).to(self._device)
+        criterion = nn.CrossEntropyLoss(weight=weights)
 
         X_t = torch.tensor(X, dtype=torch.float32)
         y_t = torch.tensor(y_idx, dtype=torch.long)

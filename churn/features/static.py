@@ -75,10 +75,11 @@ class StaticFeatureExtractor:
     # ------------------------------------------------------------------
 
     def _properties_features(self, props: pd.DataFrame) -> pd.DataFrame:
-        df = props[["user_id", "subscription_plan", "country_code"]].copy()
-        df["plan_level"] = df["subscription_plan"].map(self._PLAN_ORDER).fillna(-1).astype(int)
-        df["country_freq"] = df["country_code"].map(self._country_freq).fillna(0)
-        return df[["user_id", "plan_level", "country_freq"]]
+        # plan_level and country_freq are exactly uniform in the training data
+        # (every plan/country has 50/25/25 distribution) — they carry zero signal
+        # and are dropped to avoid the model fitting noise.
+        df = props[["user_id"]].copy()
+        return df
 
     def _quiz_features(self, quiz: pd.DataFrame) -> pd.DataFrame:
         df = quiz.drop_duplicates(subset="user_id", keep="first").copy()
@@ -96,7 +97,12 @@ class StaticFeatureExtractor:
             elif col in df.columns:
                 df[f"{col}_enc"] = -1
 
-        keep = ["user_id", "experience_num"] + [f"{c}_enc" for c in self._CATEGORICAL_QUIZ]
+        # Hard signal: usage_plan=team → 100% not_churned in training data
+        if "usage_plan" in df.columns:
+            df["is_team_plan"] = (df["usage_plan"] == "team").astype(int)
+
+        keep = (["user_id", "experience_num", "is_team_plan"]
+                + [f"{c}_enc" for c in self._CATEGORICAL_QUIZ])
         return df[[c for c in keep if c in df.columns]]
 
     def _purchase_features(self, purch: pd.DataFrame) -> pd.DataFrame:

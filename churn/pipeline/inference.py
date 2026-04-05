@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from sklearn.preprocessing import StandardScaler
 
 from churn.domain import ChurnLabel, ChurnPrediction, UserEvent
 from churn.protocols import (
@@ -92,6 +93,7 @@ class InferencePipeline:
         flat_mean: np.ndarray,
         flat_std:  np.ndarray,
         feature_cols: list[str],
+        scaler: StandardScaler | None = None,
         adapter: UserEventAdapter | None = None,
     ) -> None:
         self._features    = feature_extractor
@@ -100,10 +102,11 @@ class InferencePipeline:
         self._reducer     = reducer
         self._clusterer   = clusterer
         self._classifier  = classifier
-        self._flat_mean   = flat_mean
-        self._flat_std    = flat_std
+        self._flat_mean    = flat_mean
+        self._flat_std     = flat_std
         self._feature_cols = feature_cols
-        self._adapter     = adapter or UserEventAdapter()
+        self._scaler       = scaler
+        self._adapter      = adapter or UserEventAdapter()
 
     def predict(self, event: UserEvent) -> ChurnPrediction:
         data = self._adapter.adapt(event)
@@ -135,6 +138,8 @@ class InferencePipeline:
         full_df = full_df.reindex(columns=self._feature_cols, fill_value=0)
 
         X = full_df.values.astype(np.float32)
+        if self._scaler is not None:
+            X = self._scaler.transform(X).astype(np.float32)
 
         # Classify
         proba = self._classifier.predict_proba(X)[0]   # (3,)
@@ -269,10 +274,20 @@ class InferencePipeline:
         flat_mean = np.array(norm["mean"], dtype=np.float32)
         flat_std  = np.array(norm["std"],  dtype=np.float32)
 
-        vae       = BetaVAE.load(arts / "vae")
-        reducer   = UMAPReducer.load(arts / "umap.joblib")
-        clusterer = HDBSCANClusterer.load(arts / "hdbscan.joblib")
-        classifier = MLPClassifier.load(arts / "mlp")
+        import joblib as _joblib
+        vae        = BetaVAE.load(arts / "vae")
+        reducer    = UMAPReducer.load(arts / "umap.joblib")
+        clusterer  = HDBSCANClusterer.load(arts / "hdbscan.joblib")
+        scaler     = _joblib.load(arts / "scaler.joblib") if (arts / "scaler.joblib").exists() else None
+
+        # Try LGBM first, fall back to MLP
+        lgbm_path = arts / "lgbm"
+        mlp_path  = arts / "mlp"
+        if lgbm_path.exists():
+            from churn.classification.lgbm import LGBMChurnClassifier
+            classifier = LGBMChurnClassifier.load(lgbm_path)
+        else:
+            classifier = MLPClassifier.load(mlp_path)
 
         return cls(
             feature_extractor=feature_extractor,
@@ -284,4 +299,5 @@ class InferencePipeline:
             flat_mean=flat_mean,
             flat_std=flat_std,
             feature_cols=f_cols,
+            scaler=scaler,
         )
